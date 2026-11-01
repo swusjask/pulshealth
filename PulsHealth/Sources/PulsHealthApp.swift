@@ -15,10 +15,10 @@ struct PulsHealthApp: App {
         if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil {
             subscriptions = SubscriptionStore(entitlementReader: { false })
         } else {
-            subscriptions = SubscriptionStore()
+            subscriptions = .owner()
         }
         #else
-        subscriptions = SubscriptionStore()
+        subscriptions = .owner()
         #endif
         let engine = HealthSyncEngine(accessPolicy: { await subscriptions.currentPolicy() })
         let model = AppModel(engine: engine, subscriptions: subscriptions)
