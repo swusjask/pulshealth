@@ -31,6 +31,10 @@ final class AppModelTests: XCTestCase {
         var answer: HealthAccessRequestOutcome = .answered
         var unlisted: Set<String> = []
         private var pauseNext = false
+        /// Holds every `syncTypes` until its task is cancelled, the way a
+        /// receiver that never answers holds a sync in its retry ladder.
+        private var stallSyncs = false
+        private(set) var cancelledSyncs = 0
         private var pausedRequest: CheckedContinuation<Void, Never>?
         var hasPausedRequest: Bool { pausedRequest != nil }
 
@@ -42,6 +46,7 @@ final class AppModelTests: XCTestCase {
 
         func set(answer: HealthAccessRequestOutcome) { self.answer = answer }
         func set(unlisted: Set<String>) { self.unlisted = unlisted }
+        func set(stallSyncs: Bool) { self.stallSyncs = stallSyncs }
 
         func authorizationNeeded(for identifiers: [String]) -> Bool {
             !Set(identifiers).isSubset(of: determined)
@@ -60,7 +65,12 @@ final class AppModelTests: XCTestCase {
         func requestMedicationAuthorization() { medicationRequests += 1 }
         func startObserving() {}
         func refreshReadableHistory(force: Bool) -> [String: Date] { [:] }
-        func syncTypes(_ identifiers: [String], reason: SyncReason) { syncedTypes += identifiers }
+        func syncTypes(_ identifiers: [String], reason: SyncReason) async {
+            syncedTypes += identifiers
+            guard stallSyncs else { return }
+            try? await Task.sleep(for: .seconds(3_600))
+            if Task.isCancelled { cancelledSyncs += 1 }
+        }
         func syncAggregate(configID: UUID, reason: SyncReason) {}
         func syncActivitySummary(reason: SyncReason) {}
     }
@@ -840,6 +850,36 @@ final class AppModelTests: XCTestCase {
         XCTAssertTrue(h.model.backfillActive)
         let settled = await eventually { !h.model.isSyncingAll }
         XCTAssertTrue(settled)
+    }
+
+    func testDatabaseChangeCancelsASyncStuckOnADeadServer() async throws {
+        let access = FakeHealthAccess()
+        await access.set(stallSyncs: true)
+        let h = try await makeModel(flags: ["onboardingCompleted": true], access: access)
+        await h.model.start()
+        h.model.config.serverURL = URL(string: "http://127.0.0.1:9")!
+        h.model.config.authToken = "token"
+        h.model.config.userID = user
+        h.model.config.enabledTypes = [steps]
+        let applied = await h.model.applyDatabaseConfiguration()
+        XCTAssertTrue(applied)
+        // iOS refuses this scheduler's continued-processing identifier, so the
+        // backfill runs in the app, where the stalled fake holds it.
+        let stuck = await eventually { await access.syncedTypes.contains(steps) }
+        XCTAssertTrue(stuck)
+        XCTAssertTrue(h.model.isSyncingAll)
+        let firstID = try XCTUnwrap(h.model.activeDestinationID)
+
+        h.model.config.serverURL = mine
+        h.model.config.authToken = "second-test-token"
+        let switched = await h.model.applyConfiguration(serverChangeConfirmed: true)
+
+        XCTAssertTrue(switched, h.model.lastErrorMessage ?? "")
+        XCTAssertFalse(h.model.isSyncingAll)
+        XCTAssertEqual(h.model.appliedConfig.serverURL, mine)
+        XCTAssertNotEqual(h.model.activeDestinationID, firstID)
+        let cancelled = await access.cancelledSyncs
+        XCTAssertEqual(cancelled, 1)
     }
 
     func testDatabaseApplyClearsAnEmptiedTokenBeforeStartingObservers() async throws {

@@ -62,7 +62,10 @@ final class AppModel {
     /// Durable evidence that a BGProcessing request was submitted/pending versus
     /// the separate fact of whether iOS ever launched it.
     private(set) var backgroundScheduleStatus = BackgroundTaskScheduleStatus()
-    private(set) var isSyncingAll = false
+    /// The in-app sync-all run (Sync Now, a foreground sync, a backfill), so a
+    /// database change can cancel it instead of waiting out its retries.
+    private var syncAllTask: Task<Void, Never>?
+    var isSyncingAll: Bool { syncAllTask != nil }
     /// True from the moment the iOS 26 continued-processing backfill is
     /// submitted until it shows up: its first type starts backfilling, or its
     /// wake ends (completed, expired, skipped while locked), or it never ran at
@@ -816,7 +819,7 @@ final class AppModel {
     /// without starting sync or requesting Health permissions.
     func updateAppliedAccountProfile(_ profile: AccountProfile) async -> Bool {
         guard usesPulsHealthDatabase, appliedConfig.userID == profile.userID else { return true }
-        guard connectionEditCanStart(), !stateFileUnreadable else { return false }
+        guard await connectionEditCanStart(), !stateFileUnreadable else { return false }
         isUpdatingConnection = true
         defer { isUpdatingConnection = false }
         var updated = appliedConfig
@@ -854,7 +857,7 @@ final class AppModel {
             lastErrorMessage = "Finish setting up your database on the Sync tab and tap Apply to start its first sync."
             return false
         }
-        guard connectionEditCanStart() else { return false }
+        guard await connectionEditCanStart() else { return false }
         let submitted = config
         if submitted.serverURL != nil {
             let policy = await subscriptions.currentPolicy()
@@ -863,7 +866,7 @@ final class AppModel {
                 return false
             }
         }
-        guard connectionEditCanStart() else { return false }
+        guard await connectionEditCanStart() else { return false }
         isUpdatingConnection = true
         defer { isUpdatingConnection = false }
         // Nothing applied now would be saved (the store is read-only this
@@ -985,9 +988,7 @@ final class AppModel {
         // a Background Activity record) and under the same isSyncingAll gate as
         // Start Initial Backfill, so the two cannot run 4-wide on top of each
         // other.
-        isSyncingAll = true
-        Task {
-            defer { isSyncingAll = false }
+        startSyncAll { [engine, healthAccess] in
             let wake = await engine.beginWake(.manual, detail: "apply: backfill newly enabled types")
             let finished = await BackgroundExecution.run("PulsHealth backfill") { [healthAccess] in
                 await WakeScope.$current.withValue(wake) {
@@ -1037,7 +1038,7 @@ final class AppModel {
 
     @discardableResult
     func switchDestination(id: UUID) async -> Bool {
-        guard connectionEditCanStart() else { return false }
+        guard await connectionEditCanStart() else { return false }
         guard !stateFileUnreadable else {
             lastErrorMessage = StateUnreadableNotice.message
             return false
@@ -1059,7 +1060,7 @@ final class AppModel {
 
     @discardableResult
     func unpairDestination(id: UUID) async -> Bool {
-        guard connectionEditCanStart() else { return false }
+        guard await connectionEditCanStart() else { return false }
         guard !stateFileUnreadable else {
             lastErrorMessage = StateUnreadableNotice.message
             return false
@@ -1086,8 +1087,19 @@ final class AppModel {
         }
     }
 
-    private func connectionEditCanStart() -> Bool {
+    /// A database change outranks a running sync-all: it cancels the run and
+    /// waits for it to stop. Nothing is lost, because anchors move only after
+    /// the server acks a batch. Waiting the run out instead could take minutes
+    /// against a dead server (every pack walks the retry ladder), and each
+    /// return to the app starts a new foreground run, so the edit never got in.
+    private func connectionEditCanStart() async -> Bool {
         guard !isUpdatingConnection else { return false }
+        if let running = syncAllTask {
+            await engine.eventLog.log(.info, "Database change requested; stopping the running sync")
+            running.cancel()
+            await running.value
+            guard !isUpdatingConnection else { return false }
+        }
         guard activeConnectionTests == 0 else {
             lastErrorMessage = "A connection test is running. Nothing changed. Wait for it to finish, then try again."
             return false
@@ -1339,20 +1351,20 @@ final class AppModel {
         }
         guard !isUpdatingConnection, !isSyncingAll, !continuedBackfillPending, config.serverURL != nil,
               !config.observedTypeIdentifiers.isEmpty else { return }
-        isSyncingAll = true
-        defer { isSyncingAll = false }
         // "foreground" = scenePhase became active; everything else (Sync Now,
         // pull-to-refresh) is user-driven.
         let wakeTrigger: WakeTrigger = trigger == "foreground" ? .foreground : .manual
-        let wake = await engine.beginWake(wakeTrigger, detail: trigger)
-        // Leaving the app mid-sync used to freeze it where it stood; this buys
-        // the run iOS's background grace period and ends it cleanly after.
-        let finished = await BackgroundExecution.run("PulsHealth sync") { [engine] in
-            await WakeScope.$current.withValue(wake) {
-                await engine.syncAllEnabled(reason: .incremental)
+        await runSyncAll { [engine] in
+            let wake = await engine.beginWake(wakeTrigger, detail: trigger)
+            // Leaving the app mid-sync used to freeze it where it stood; this buys
+            // the run iOS's background grace period and ends it cleanly after.
+            let finished = await BackgroundExecution.run("PulsHealth sync") {
+                await WakeScope.$current.withValue(wake) {
+                    await engine.syncAllEnabled(reason: .incremental)
+                }
             }
+            await engine.finishWake(wake, outcome: finished ? .completed : .expired)
         }
-        await engine.finishWake(wake, outcome: finished ? .completed : .expired)
     }
 
     func startBackfill() async {
@@ -1372,15 +1384,37 @@ final class AppModel {
         if #available(iOS 26.0, *), submitContinuedBackfill() {
             return
         }
-        isSyncingAll = true
-        defer { isSyncingAll = false }
-        let wake = await engine.beginWake(.manual, detail: "foreground backfill")
-        let finished = await BackgroundExecution.run("PulsHealth backfill") { [engine] in
-            await WakeScope.$current.withValue(wake) {
-                await engine.syncAllEnabled(reason: .backfill)
+        await runSyncAll { [engine] in
+            let wake = await engine.beginWake(.manual, detail: "foreground backfill")
+            let finished = await BackgroundExecution.run("PulsHealth backfill") {
+                await WakeScope.$current.withValue(wake) {
+                    await engine.syncAllEnabled(reason: .backfill)
+                }
             }
+            await engine.finishWake(wake, outcome: finished ? .completed : .expired)
         }
-        await engine.finishWake(wake, outcome: finished ? .completed : .expired)
+    }
+
+    /// Starts `work` as the one sync-all run. Callers check `isSyncingAll`
+    /// first; it is true from this call until `work` has returned.
+    @discardableResult
+    private func startSyncAll(_ work: @escaping @MainActor @Sendable () async -> Void) -> Task<Void, Never> {
+        let task = Task { @MainActor [weak self] in
+            await work()
+            self?.syncAllTask = nil
+        }
+        syncAllTask = task
+        return task
+    }
+
+    /// `startSyncAll`, awaited. Cancelling the caller cancels the run.
+    private func runSyncAll(_ work: @escaping @MainActor @Sendable () async -> Void) async {
+        let task = startSyncAll(work)
+        await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            task.cancel()
+        }
     }
 
     func syncOne(_ identifier: String) async {
