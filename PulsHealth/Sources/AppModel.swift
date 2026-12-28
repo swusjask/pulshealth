@@ -96,6 +96,11 @@ final class AppModel {
     @ObservationIgnored private var hasLoadedServers = false
     /// One ID for this iPhone, whichever server asks.
     @ObservationIgnored private var deviceID: String?
+    /// Latest APNs device token hex received from UIApplicationDelegate.
+    @ObservationIgnored private var lastAPNsTokenHex: String?
+    /// Last registered push token tuple per server ID to avoid duplicate POSTs.
+    @ObservationIgnored private var lastRegisteredPushTokens: [UUID: PushRegistrationFingerprint] = [:]
+    @ObservationIgnored let pushClient = PushRegistrationClient()
     let subscriptions: SubscriptionStore
     /// Changes when a server was added: the Connections tab opens its page.
     var initialSyncReviewRequested = UUID()
@@ -399,7 +404,18 @@ final class AppModel {
     }
 
     func removeConnection(_ server: ServerModel) async -> Bool {
+        let oldURL = server.appliedConfig.serverURL
+        let oldToken = server.appliedConfig.authToken
+        let oldUserID = server.appliedConfig.userID
+        lastRegisteredPushTokens.removeValue(forKey: server.id)
         guard await server.disconnect() else { return false }
+        if !Self.isRunningTests, let oldURL, let oldToken {
+            let resolvedDeviceID = await resolvedPushDeviceID()
+            Task { [pushClient] in
+                await pushClient.unregisterToken(
+                    baseURL: oldURL, authToken: oldToken, userID: oldUserID, deviceID: resolvedDeviceID)
+            }
+        }
         if server !== servers[0] { drop(server) }
         if let shown = connections.first { select(shown) }
         return true
@@ -422,6 +438,71 @@ final class AppModel {
         if !isAcceptingSetup, let review = setupReview {
             setupReview = review.updated(connections: connections.map(\.appliedConfig))
         }
+        Task { await registerPushTokenIfAvailable() }
+    }
+
+    // MARK: - Remote push registration
+
+    nonisolated static var isRunningTests: Bool {
+        ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+    }
+
+    private struct PushRegistrationFingerprint: Equatable {
+        let serverURL: URL
+        let authToken: String
+        let userID: String
+        let tokenHex: String
+    }
+
+    func updateAPNsToken(_ tokenHex: String) {
+        lastAPNsTokenHex = tokenHex
+        Task { await registerPushTokenIfAvailable() }
+    }
+
+    func resolvedPushDeviceID() async -> String {
+        if let deviceID { return deviceID }
+        let loaded = await engine.store.deviceID
+        deviceID = loaded
+        return loaded
+    }
+
+    func registerPushTokenIfAvailable() async {
+        guard !Self.isRunningTests else { return }
+        guard hasLoadedServers, let tokenHex = lastAPNsTokenHex, !tokenHex.isEmpty else { return }
+        let resolvedDeviceID = await resolvedPushDeviceID()
+        let bundleID = Bundle.main.bundleIdentifier ?? BackgroundSyncScheduler.fallbackBundleIdentifier
+        let activeIDs = Set(connections.map(\.id))
+        lastRegisteredPushTokens = lastRegisteredPushTokens.filter { activeIDs.contains($0.key) }
+
+        for server in connections {
+            guard !server.isPaused else { continue }
+            guard let serverURL = server.appliedConfig.serverURL,
+                  let authToken = server.appliedConfig.authToken
+            else {
+                continue
+            }
+            let userID = server.appliedConfig.userID
+            let fingerprint = PushRegistrationFingerprint(
+                serverURL: serverURL, authToken: authToken, userID: userID, tokenHex: tokenHex)
+            guard lastRegisteredPushTokens[server.id] != fingerprint else { continue }
+            do {
+                let registered = try await pushClient.registerToken(
+                    baseURL: serverURL,
+                    authToken: authToken,
+                    userID: userID,
+                    deviceID: resolvedDeviceID,
+                    tokenHex: tokenHex,
+                    environment: .current,
+                    bundleID: bundleID
+                )
+                if registered {
+                    lastRegisteredPushTokens[server.id] = fingerprint
+                }
+            } catch {
+                await server.engine.eventLog.log(
+                    .warn, "Push token registration failed: \(error.localizedDescription)")
+            }
+        }
     }
 
     // MARK: - Lifecycle
@@ -442,6 +523,7 @@ final class AppModel {
 
         await subscriptions.start()
         await loadServers()
+        Task { await registerPushTokenIfAvailable() }
         if !subscriptions.hasPro { export.draft.range = .last30Days }
         authorizationRequested = defaults.bool(forKey: "authorizationRequested")
         // Don't trust the one-shot flag alone: types added to the catalog after

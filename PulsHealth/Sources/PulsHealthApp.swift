@@ -4,6 +4,7 @@ import UserNotifications
 
 @main
 struct PulsHealthApp: App {
+    @UIApplicationDelegateAdaptor(PushSyncDelegate.self) private var pushDelegate
     @State private var model: AppModel
     /// iOS holds its delegate weakly.
     private let reminderTaps: ReminderTaps
@@ -31,6 +32,7 @@ struct PulsHealthApp: App {
             else { model.sharing.returnToConnections = UUID() }
         }
         UNUserNotificationCenter.current().delegate = reminderTaps
+        pushDelegate.attach(model)
         // Must happen before app launch finishes so iOS can deliver
         // background task launches.
         model.scheduler.register()
@@ -62,9 +64,11 @@ struct PulsHealthApp: App {
         .onChange(of: scenePhase, initial: true) { previous, phase in
             switch phase {
             case .active:
+                pushDelegate.ensureRegisteredIfNeeded()
                 model.reviews.beginSession()
                 let catchup = model.reviews.beginForegroundSync()
                 let reminderCameDue = model.reminders.cameDue
+                Task { await model.registerPushTokenIfAvailable() }
                 // Catch up whenever the user opens the app — the most reliable
                 // sync trigger on iOS. Review requests wait for it to settle.
                 Task {

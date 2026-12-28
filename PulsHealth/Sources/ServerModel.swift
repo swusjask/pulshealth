@@ -766,6 +766,121 @@ final class ServerModel: Identifiable {
         }
     }
 
+    /// Handles a silent APNs push for this server under a shared `deadline`,
+    /// running through `startSyncAll` so connection edits and the push backstop
+    /// can cancel it cleanly. Returns true if any batch or sample was uploaded.
+    func runRemotePushSync(
+        requestID: String,
+        deviceID: String,
+        deadline: ContinuousClock.Instant,
+        pushClient: PushRegistrationClient
+    ) async -> Bool {
+        guard !isPaused,
+              let baseURL = appliedConfig.serverURL,
+              let authToken = appliedConfig.authToken
+        else {
+            return false
+        }
+        let userID = appliedConfig.userID
+
+        let wake = WakeContext(trigger: .remotePush)
+        let accessible = await engine.isHealthDataAccessible()
+        if !accessible {
+            await engine.registerWake(wake, detail: "remote push — device locked, skipped")
+            await engine.finishWake(wake, outcome: .skippedLocked)
+            await pushClient.sendAck(
+                baseURL: baseURL,
+                authToken: authToken,
+                userID: userID,
+                deviceID: deviceID,
+                requestID: requestID,
+                status: .phoneLocked,
+                samplesSent: 0,
+                batchesSent: 0,
+                detail: "device locked"
+            )
+            return false
+        }
+
+        guard !isUpdatingConnection, !isSyncingAll else { return false }
+
+        let startedAt = wake.startedAt
+        await engine.registerWake(wake, detail: "remote push \(requestID)")
+
+        let timedOut: Bool
+        let wasCancelled: Bool
+        if ContinuousClock.now >= deadline {
+            timedOut = true
+            wasCancelled = Task.isCancelled
+        } else {
+            let syncTask = startSyncAll { [engine] in
+                await WakeScope.$current.withValue(wake) {
+                    await engine.syncAllEnabled(reason: .incremental)
+                }
+            }
+            timedOut = await withTaskCancellationHandler {
+                await withTaskGroup(of: Bool.self) { group in
+                    group.addTask {
+                        await syncTask.value
+                        return false
+                    }
+                    group.addTask {
+                        try? await Task.sleep(until: deadline, clock: .continuous)
+                        return !Task.isCancelled
+                    }
+                    let first = await group.next() ?? false
+                    if first {
+                        syncTask.cancel()
+                    }
+                    group.cancelAll()
+                    _ = await group.next()
+                    return first
+                }
+            } onCancel: {
+                syncTask.cancel()
+            }
+            wasCancelled = Task.isCancelled || syncTask.isCancelled
+        }
+
+        await engine.store.persistNow()
+        let expired = timedOut || wasCancelled
+        await engine.finishWake(wake, outcome: expired ? .expired : .completed)
+
+        let record = await engine.wakeLog.recent(limit: 50).last(where: { $0.id == wake.id })
+        let batches = record?.batches ?? 0
+        let samples = record?.samples ?? 0
+
+        let status: PushAckStatus
+        let detail: String?
+        if batches > 0 || samples > 0 {
+            status = .synced
+            detail = expired ? "deadline reached; partial sync persisted" : nil
+        } else if expired {
+            status = .error
+            detail = "sync deadline reached before any batch completed"
+        } else if let errorEvent = await engine.eventLog.recent(limit: 50)
+            .last(where: { $0.level == .error && $0.date >= startedAt }) {
+            status = .error
+            detail = errorEvent.message
+        } else {
+            status = .upToDate
+            detail = nil
+        }
+
+        await pushClient.sendAck(
+            baseURL: baseURL,
+            authToken: authToken,
+            userID: userID,
+            deviceID: deviceID,
+            requestID: requestID,
+            status: status,
+            samplesSent: samples,
+            batchesSent: batches,
+            detail: detail
+        )
+        return batches > 0 || samples > 0
+    }
+
     func startBackfill() async {
         guard !isPaused else { return }
         guard (await subscriptions.currentPolicy(forServer: id)).allows(appliedConfig) else { app.showPro(syncProContext); return }

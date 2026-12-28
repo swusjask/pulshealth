@@ -13,6 +13,8 @@ public enum WakeTrigger: String, Codable, Sendable, CaseIterable {
     case backgroundRefresh
     /// iOS 26 BGContinuedProcessingTask (user-initiated backfill, system UI).
     case backgroundContinued
+    /// Silent APNs push requesting an on-demand incremental sync.
+    case remotePush
     /// The user brought the app to the foreground (scenePhase → active).
     case foreground
     /// The user tapped Sync Now / pull-to-refresh / Start Backfill.
@@ -24,6 +26,7 @@ public enum WakeTrigger: String, Codable, Sendable, CaseIterable {
         case .backgroundProcessing: return "BG Processing"
         case .backgroundRefresh: return "Refresh"
         case .backgroundContinued: return "Continued"
+        case .remotePush: return "Remote Push"
         case .foreground: return "Foreground"
         case .manual: return "Manual"
         }
@@ -34,7 +37,7 @@ public enum WakeTrigger: String, Codable, Sendable, CaseIterable {
     /// actively driving the app.
     public var isBackground: Bool {
         switch self {
-        case .observer, .backgroundProcessing, .backgroundRefresh, .backgroundContinued: return true
+        case .observer, .backgroundProcessing, .backgroundRefresh, .backgroundContinued, .remotePush: return true
         case .foreground, .manual: return false
         }
     }

@@ -32,6 +32,7 @@ targets:
     entitlements:
       path: PulsHealth.entitlements
       properties:
+        aps-environment: development
         com.apple.developer.healthkit: true
         com.apple.developer.healthkit.background-delivery: true
         # Links iOS opens here instead of in the browser: data requests and
@@ -88,6 +89,7 @@ targets:
         UIBackgroundModes:
           - fetch
           - processing
+          - remote-notification
         ITSAppUsesNonExemptEncryption: false
         # iPad multitasking requires all four orientations (or
         # UIRequiresFullScreen); upload validation fails without them.
