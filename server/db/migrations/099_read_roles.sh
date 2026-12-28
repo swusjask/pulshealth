@@ -164,6 +164,9 @@ BEGIN
   IF to_regclass('public.device_tokens') IS NOT NULL THEN
     REVOKE ALL ON TABLE device_tokens FROM grafana;
   END IF;
+  IF to_regclass('public.push_tokens') IS NOT NULL THEN
+    REVOKE ALL ON TABLE push_tokens FROM grafana;
+  END IF;
 END
 $$;
 
@@ -543,7 +546,10 @@ FROM (VALUES
   ('survey_answers',         ARRAY['SELECT', 'INSERT', 'UPDATE']),
   -- ResolveDeviceToken (lookup, last_seen_at), and the CLI's issue, revoke,
   -- rename and list.
-  ('device_tokens',          ARRAY['SELECT', 'INSERT', 'UPDATE'])
+  ('device_tokens',          ARRAY['SELECT', 'INSERT', 'UPDATE']),
+  -- APNs push tokens for on-demand silent-push sync: register, lookup,
+  -- status update, and delete.
+  ('push_tokens',            ARRAY['SELECT', 'INSERT', 'UPDATE', 'DELETE'])
 ) AS t(relname, privileges)
 CROSS JOIN LATERAL unnest(t.privileges) AS p(privilege_type)
 -- Present on every database this runs against after a normal migrate run;

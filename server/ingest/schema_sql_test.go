@@ -140,3 +140,32 @@ func TestGrafanaCannotReadDeviceTokens(t *testing.T) {
 		}
 	}
 }
+
+func TestPushTokensSchema(t *testing.T) {
+	sql := readSQL(t, "../db/migrations/056_push_tokens.sql")
+	for _, want := range []string{
+		"CREATE TABLE IF NOT EXISTS push_tokens",
+		"user_id          uuid        NOT NULL REFERENCES users(id)",
+		"CHECK (environment IN ('production', 'sandbox'))",
+		"PRIMARY KEY (user_id, device_id)",
+		"CREATE INDEX IF NOT EXISTS push_tokens_active_user_idx",
+		"WHERE invalidated_at IS NULL",
+	} {
+		if !strings.Contains(sql, want) {
+			t.Fatalf("push_tokens schema missing %q", want)
+		}
+	}
+}
+
+func TestGrafanaCannotReadPushTokens(t *testing.T) {
+	script := readSQL(t, "../db/migrations/099_read_roles.sh")
+	for _, want := range []string{
+		"to_regclass('public.push_tokens') IS NOT NULL",
+		"REVOKE ALL ON TABLE push_tokens FROM grafana",
+		"('push_tokens',            ARRAY['SELECT', 'INSERT', 'UPDATE', 'DELETE'])",
+	} {
+		if !strings.Contains(script, want) {
+			t.Fatalf("read-roles script missing %q", want)
+		}
+	}
+}
