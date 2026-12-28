@@ -863,6 +863,9 @@ collection token):
   `phone_locked`, `paused`, `error`) for a silent-push `request_id`.
 - `POST /v1/sync/request` — trigger a silent push to the user's active devices
   and wait up to `timeout_seconds` (1–25) for fresh uploads or acknowledgements.
+  Returns `request_id`, `sync_status`, `waited_ms`, `batches_received`,
+  `samples_received`, `devices_pushed`, and optional APNs delivery metadata
+  (`apns_status`, `apns_id`, `apns_environment`, `detail`).
 
 ### 9.7 `GET /healthz`
 

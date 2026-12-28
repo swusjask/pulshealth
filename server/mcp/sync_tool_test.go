@@ -270,3 +270,42 @@ func TestRequestSync_EnforcesPinnedUserScope(t *testing.T) {
 	})
 	wantToolError(t, err, "pinned")
 }
+
+func TestRequestSync_PropagatesAPNSReceiptMetadata(t *testing.T) {
+	now := time.Date(2026, 12, 28, 7, 0, 0, 0, time.UTC)
+	f := newFakeAPI(t)
+	hrVal := 72.0
+	hrUnit := "count/min"
+	f.respond("/v1/catalog/types", http.StatusOK, map[string]any{
+		"types": []CatalogType{
+			{Identifier: "HKQuantityTypeIdentifierHeartRate", Kind: "quantity", Unit: &hrUnit},
+		},
+	})
+	f.respond("/v1/metrics/latest", http.StatusOK, map[string]any{
+		"metrics": []LatestMetric{{
+			Identifier: "HKQuantityTypeIdentifierHeartRate",
+			Unit:       &hrUnit,
+			Value:      &hrVal,
+			Timestamp:  now.Add(-60 * time.Second).UnixMilli(),
+		}},
+	})
+	ingestSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"request_id":"req-123","sync_status":"timeout","waited_ms":1000,"devices_pushed":1,"apns_status":200,"apns_id":"apple-id-999","apns_environment":"production"}`))
+	}))
+	defer ingestSrv.Close()
+
+	s := f.service(t, "UTC")
+	s.now = func() time.Time { return now }
+	ic, _ := NewIngestClient(ingestSrv.URL, "ingest-tok", ingestSrv.Client())
+	s.ingest = ic
+
+	var out requestSyncOutput
+	res, _, err := s.requestSync(context.Background(), nil, requestSyncInput{
+		Types: []string{"HKQuantityTypeIdentifierHeartRate"},
+	})
+	resultJSON(t, res, err, &out)
+	if out.RequestID != "req-123" || out.DevicesPushed != 1 || out.APNSStatus != 200 || out.APNSID != "apple-id-999" || out.APNSEnvironment != "production" {
+		t.Fatalf("unexpected APNs metadata in MCP output: %+v", out)
+	}
+}

@@ -37,8 +37,13 @@ type syncMetricEntry struct {
 type requestSyncOutput struct {
 	UserID          string            `json:"user_id,omitempty"`
 	AsOf            string            `json:"as_of"`
+	RequestID       string            `json:"request_id,omitempty"`
 	SyncStatus      string            `json:"sync_status"`
 	WaitedMS        int64             `json:"waited_ms"`
+	DevicesPushed   int               `json:"devices_pushed"`
+	APNSStatus      int               `json:"apns_status,omitempty"`
+	APNSID          string            `json:"apns_id,omitempty"`
+	APNSEnvironment string            `json:"apns_environment,omitempty"`
 	BatchesReceived int64             `json:"batches_received"`
 	SamplesReceived int64             `json:"samples_received"`
 	Detail          string            `json:"detail,omitempty"`
@@ -103,8 +108,13 @@ func (s *service) requestSync(ctx context.Context, req *mcp.CallToolRequest, in 
 		out.SyncStatus = "ingest_error"
 		out.Detail = syncErr.Error()
 	} else {
+		out.RequestID = syncRes.RequestID
 		out.SyncStatus = syncRes.SyncStatus
 		out.WaitedMS = syncRes.WaitedMS
+		out.DevicesPushed = syncRes.DevicesPushed
+		out.APNSStatus = syncRes.APNSStatus
+		out.APNSID = syncRes.APNSID
+		out.APNSEnvironment = syncRes.APNSEnvironment
 		out.BatchesReceived = syncRes.BatchesReceived
 		out.SamplesReceived = syncRes.SamplesReceived
 		out.Detail = syncRes.Detail

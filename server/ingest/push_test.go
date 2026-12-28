@@ -731,6 +731,48 @@ type fakeTokenMap struct {
 	byHash map[string]deviceToken
 }
 
+func TestSyncRequestReportsAPNSDeliveryMetadata(t *testing.T) {
+	ps := newFakePushStore()
+	ps.tokens[defaultUserID+"|iphone-1"] = pushToken{
+		UserID:      defaultUserID,
+		DeviceID:    "iphone-1",
+		APNSToken:   strings.Repeat("ab", 32),
+		Environment: "production",
+		BundleID:    "io.example.health",
+	}
+	sender := &fakePushSender{
+		fn: func(_ context.Context, _, _, _, _ string) (PushResult, error) {
+			return PushResult{StatusCode: http.StatusOK, APNSID: "apns-uuid-200"}, nil
+		},
+	}
+	srv := newTestServer(&fakeStore{})
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	srv.lifetime = ctx
+	srv.pushTokens = ps
+	srv.apns = sender
+	h := srv.routes()
+
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, authJSONRequest(http.MethodPost, "/v1/sync/request", "secret", `{"timeout_seconds":1}`))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+	var res syncResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &res); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if res.APNSStatus != http.StatusOK {
+		t.Errorf("apns_status = %d, want 200", res.APNSStatus)
+	}
+	if res.APNSID != "apns-uuid-200" {
+		t.Errorf("apns_id = %q, want apns-uuid-200", res.APNSID)
+	}
+	if res.APNSEnvironment != "production" {
+		t.Errorf("apns_environment = %q, want production", res.APNSEnvironment)
+	}
+}
+
 func (m *fakeTokenMap) ResolveDeviceToken(_ context.Context, hash []byte) (deviceToken, error) {
 	if tok, ok := m.byHash[string(hash)]; ok {
 		return tok, nil

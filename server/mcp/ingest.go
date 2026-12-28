@@ -32,6 +32,9 @@ type SyncResult struct {
 	BatchesReceived int64  `json:"batches_received"`
 	SamplesReceived int64  `json:"samples_received"`
 	DevicesPushed   int    `json:"devices_pushed"`
+	APNSStatus      int    `json:"apns_status,omitempty"`
+	APNSID          string `json:"apns_id,omitempty"`
+	APNSEnvironment string `json:"apns_environment,omitempty"`
 	Detail          string `json:"detail,omitempty"`
 }
 

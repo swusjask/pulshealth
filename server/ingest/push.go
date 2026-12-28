@@ -137,6 +137,12 @@ func (s *Server) handleRegisterPushToken(w http.ResponseWriter, r *http.Request)
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to store push token"})
 		return
 	}
+	s.log.Info("push token registered",
+		"user_id", userID,
+		"device_id", req.DeviceID,
+		"environment", req.Environment,
+		"bundle_id", req.BundleID,
+	)
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
@@ -228,6 +234,15 @@ func (s *Server) handlePushAck(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid status"})
 		return
 	}
+	s.log.Info("push ack received",
+		"request_id", req.RequestID,
+		"user_id", userID,
+		"device_id", req.DeviceID,
+		"status", req.Status,
+		"batches_sent", req.BatchesSent,
+		"samples_sent", req.SamplesSent,
+		"detail", sanitizePushText(req.Detail),
+	)
 	if s.syncBroker != nil {
 		s.syncBroker.notifyAck(userID, req)
 	}
@@ -245,6 +260,9 @@ type syncResponse struct {
 	BatchesReceived int64  `json:"batches_received"`
 	SamplesReceived int64  `json:"samples_received"`
 	DevicesPushed   int    `json:"devices_pushed"`
+	APNSStatus      int    `json:"apns_status,omitempty"`
+	APNSID          string `json:"apns_id,omitempty"`
+	APNSEnvironment string `json:"apns_environment,omitempty"`
 	Detail          string `json:"detail,omitempty"`
 }
 
@@ -299,6 +317,18 @@ func (s *Server) handleSyncRequest(w http.ResponseWriter, r *http.Request) {
 		go s.runSyncJob(userID, job)
 	}
 	res := job.wait(r.Context(), start, timeout)
+	s.log.Info("sync request completed",
+		"request_id", res.RequestID,
+		"user_id", userID,
+		"sync_status", res.SyncStatus,
+		"waited_ms", res.WaitedMS,
+		"devices_pushed", res.DevicesPushed,
+		"apns_status", res.APNSStatus,
+		"apns_id", res.APNSID,
+		"apns_environment", res.APNSEnvironment,
+		"batches_received", res.BatchesReceived,
+		"samples_received", res.SamplesReceived,
+	)
 	writeJSON(w, http.StatusOK, res)
 }
 
@@ -335,10 +365,13 @@ func (s *Server) runSyncJob(userID string, job *syncJob) {
 
 	sendCtx, cancelSend := context.WithTimeout(jobCtx, apnsSendTimeout)
 	var (
-		wg            sync.WaitGroup
-		resMu         sync.Mutex
-		devicesPushed int
-		lastErr       string
+		wg              sync.WaitGroup
+		resMu           sync.Mutex
+		devicesPushed   int
+		apnsStatus      int
+		apnsID          string
+		apnsEnvironment string
+		lastErr         string
 	)
 	for _, tok := range tokens {
 		wg.Add(1)
@@ -361,14 +394,38 @@ func (s *Server) runSyncJob(userID string, job *syncJob) {
 				invalidate = pushRes.InvalidToken
 				errDetail = statusStr
 			}
+			s.log.Info("apns silent push sent",
+				"request_id", job.requestID,
+				"user_id", userID,
+				"device_id", tok.DeviceID,
+				"environment", tok.Environment,
+				"bundle_id", tok.BundleID,
+				"status_code", pushRes.StatusCode,
+				"apns_id", pushRes.APNSID,
+				"reason", sanitizePushText(pushRes.Reason, tok.APNSToken),
+				"invalid_token", invalidate,
+				"err", errDetail,
+			)
 			if recErr := s.pushTokens.RecordPushAttempt(jobCtx, userID, tok.DeviceID, tok.APNSToken, statusStr, invalidate); recErr != nil {
 				s.log.Warn("record push attempt failed", "user_id", userID, "device_id", tok.DeviceID, "err", recErr.Error())
 			}
 			resMu.Lock()
 			if err == nil && pushRes.StatusCode == http.StatusOK {
 				devicesPushed++
-			} else if errDetail != "" {
-				lastErr = errDetail
+				if apnsStatus != http.StatusOK {
+					apnsStatus = pushRes.StatusCode
+					apnsID = pushRes.APNSID
+					apnsEnvironment = tok.Environment
+				}
+			} else {
+				if apnsStatus == 0 && (pushRes.StatusCode != 0 || errDetail != "") {
+					apnsStatus = pushRes.StatusCode
+					apnsID = pushRes.APNSID
+					apnsEnvironment = tok.Environment
+					lastErr = errDetail
+				} else if lastErr == "" && errDetail != "" {
+					lastErr = errDetail
+				}
 			}
 			resMu.Unlock()
 		}(tok)
@@ -378,15 +435,18 @@ func (s *Server) runSyncJob(userID string, job *syncJob) {
 
 	if devicesPushed == 0 {
 		s.syncBroker.finish(userID, job, syncResponse{
-			RequestID:  job.requestID,
-			SyncStatus: "apns_error",
-			WaitedMS:   time.Since(job.startedAt).Milliseconds(),
-			Detail:     sanitizePushText(lastErr),
+			RequestID:       job.requestID,
+			SyncStatus:      "apns_error",
+			WaitedMS:        time.Since(job.startedAt).Milliseconds(),
+			APNSStatus:      apnsStatus,
+			APNSID:          apnsID,
+			APNSEnvironment: apnsEnvironment,
+			Detail:          sanitizePushText(lastErr),
 		})
 		return
 	}
 
-	job.setExpectedDevices(devicesPushed)
+	job.setPushDelivery(devicesPushed, apnsStatus, apnsID, apnsEnvironment)
 
 	var final syncResponse
 	select {
@@ -419,6 +479,9 @@ type syncJob struct {
 
 	mu              sync.Mutex
 	devicesPushed   int
+	apnsStatus      int
+	apnsID          string
+	apnsEnvironment string
 	pushesComplete  bool
 	batchesReceived int64
 	samplesReceived int64
@@ -489,9 +552,12 @@ func (b *syncBroker) notifyAck(userID string, ack pushAckRequest) {
 	j.mu.Unlock()
 }
 
-func (j *syncJob) setExpectedDevices(n int) {
+func (j *syncJob) setPushDelivery(n, apnsStatus int, apnsID, apnsEnvironment string) {
 	j.mu.Lock()
 	j.devicesPushed = n
+	j.apnsStatus = apnsStatus
+	j.apnsID = apnsID
+	j.apnsEnvironment = apnsEnvironment
 	j.pushesComplete = true
 	if n > 0 {
 		for _, ack := range j.acks {
@@ -549,6 +615,9 @@ func (j *syncJob) buildResolvedResponse(start time.Time) syncResponse {
 		BatchesReceived: batches,
 		SamplesReceived: samples,
 		DevicesPushed:   j.devicesPushed,
+		APNSStatus:      j.apnsStatus,
+		APNSID:          j.apnsID,
+		APNSEnvironment: j.apnsEnvironment,
 		Detail:          sanitizePushText(bestDetail),
 	}
 }
@@ -569,6 +638,9 @@ func (j *syncJob) buildTimeoutResponse(start time.Time) syncResponse {
 		BatchesReceived: j.batchesReceived,
 		SamplesReceived: j.samplesReceived,
 		DevicesPushed:   j.devicesPushed,
+		APNSStatus:      j.apnsStatus,
+		APNSID:          j.apnsID,
+		APNSEnvironment: j.apnsEnvironment,
 		Detail:          detail,
 	}
 }
