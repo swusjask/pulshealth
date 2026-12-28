@@ -129,22 +129,24 @@ extension AppModel {
         guard !activeServers.isEmpty else { return .noData }
 
         let client = pushClient
-        let anyNewData = await withTaskGroup(of: Bool.self) { group in
-            for server in activeServers {
-                group.addTask { @MainActor in
-                    await server.runRemotePushSync(
-                        requestID: requestID,
-                        deviceID: resolvedDeviceID,
-                        deadline: deadline,
-                        pushClient: client
-                    )
-                }
+        let tasks: [Task<Bool, Never>] = activeServers.map { server in
+            Task { @MainActor in
+                await server.runRemotePushSync(
+                    requestID: requestID,
+                    deviceID: resolvedDeviceID,
+                    deadline: deadline,
+                    pushClient: client
+                )
             }
+        }
+        let anyNewData = await withTaskCancellationHandler {
             var foundNewData = false
-            for await hadNewData in group {
-                if hadNewData { foundNewData = true }
+            for task in tasks {
+                if await task.value { foundNewData = true }
             }
             return foundNewData
+        } onCancel: {
+            for task in tasks { task.cancel() }
         }
 
         return anyNewData ? .newData : .noData
