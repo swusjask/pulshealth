@@ -150,6 +150,17 @@ func run(logger *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+	apnsCfg, err := loadAPNSConfig(os.Getenv)
+	if err != nil {
+		return err
+	}
+	var apnsClient *APNSClient
+	if apnsCfg != nil {
+		apnsClient, err = NewAPNSClient(*apnsCfg, nil)
+		if err != nil {
+			return err
+		}
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -169,6 +180,11 @@ func run(logger *slog.Logger) error {
 	srv := newServer(store, store, token, allowShared, trustProxyHeaders, logger)
 	srv.lifetime = lifetime
 	srv.collectionKeys = collectionKeys
+	srv.pushTokens = store
+	if apnsClient != nil {
+		srv.apns = apnsClient
+		logger.Info("apns silent push enabled", "bundle_id", apnsCfg.BundleID)
+	}
 	if allowInvitations {
 		srv.inviter = store
 	}
@@ -307,7 +323,11 @@ type Server struct {
 	// inviter makes the owner's invitations (invitations.go); nil
 	// when PULS_INVITATIONS=false.
 	inviter inviter
-	log     *slog.Logger
+	// pushTokens, apns and syncBroker drive on-demand silent-push sync (push.go).
+	pushTokens pushStore
+	apns       pushSender
+	syncBroker *syncBroker
+	log        *slog.Logger
 
 	// Per-client-IP token bucket charged by failed authentications only
 	// (see ratelimit.go).
@@ -338,6 +358,7 @@ func newServer(store ingester, tokens tokenResolver, sharedToken string, allowSh
 		trustProxyHeaders: trustProxyHeaders,
 		batchSlots:        make(chan struct{}, defaultMaxInflightBatches),
 		lifetime:          context.Background(),
+		syncBroker:        newSyncBroker(),
 	}
 }
 
@@ -352,6 +373,10 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("GET /v1/routes/{uuid}", s.notInvited(s.handleRoute))
 	mux.HandleFunc("GET /v1/routes/{uuid}/metrics", s.notInvited(s.handleRouteMetrics))
 	mux.HandleFunc("POST /v1/invitations", s.ownerOnly(s.handleInvite))
+	mux.HandleFunc("POST /v1/push/token", s.forbidInvitedOrCollection(s.handleRegisterPushToken))
+	mux.HandleFunc("DELETE /v1/push/token", s.forbidInvitedOrCollection(s.handleDeletePushToken))
+	mux.HandleFunc("POST /v1/push/ack", s.forbidInvitedOrCollection(s.handlePushAck))
+	mux.HandleFunc("POST /v1/sync/request", s.forbidInvitedOrCollection(s.handleSyncRequest))
 	mux.HandleFunc("GET /v1/capabilities", s.auth(s.handleCapabilities))
 	mux.HandleFunc("GET /healthz", s.handleHealthz)
 	return mux
@@ -529,6 +554,12 @@ func (s *Server) handleBatch(w http.ResponseWriter, r *http.Request) {
 		"insert_ms", insertDur.Milliseconds(),
 		"retries", res.Retries,
 	)
+	if s.syncBroker != nil && !res.DuplicateBatch {
+		if total := res.Accepted + res.AggregateSamples + res.ActivitySummaries + res.RoutePoints + res.SeriesPoints + res.Deleted; total > 0 {
+			s.syncBroker.notifyBatch(batch.Header.UserID, total)
+		}
+	}
+
 	writeJSON(w, http.StatusOK, map[string]int64{
 		"accepted":          res.Accepted,
 		"deleted":           res.Deleted,
@@ -852,8 +883,18 @@ func intParam(value, name string) (int, error) {
 // here is the earliest possible signal of a mistyped token.
 func (s *Server) handleCapabilities(w http.ResponseWriter, r *http.Request) {
 	features := capabilityFeatures
-	if p, ok := principalFrom(r.Context()); ok && s.mayInvite(p) {
-		features = append(slices.Clone(features), featureInvitations)
+	if p, ok := principalFrom(r.Context()); ok {
+		canInvite := s.mayInvite(p)
+		canPushSync := s.mayPushSync(p)
+		if canInvite || canPushSync {
+			features = slices.Clone(features)
+			if canInvite {
+				features = append(features, featureInvitations)
+			}
+			if canPushSync {
+				features = append(features, featurePushSync)
+			}
+		}
 	}
 	writeJSON(w, http.StatusOK, capabilities{
 		ProtocolVersions: supportedProtocolVersions,

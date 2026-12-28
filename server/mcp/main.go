@@ -56,9 +56,11 @@ func version() string {
 
 // config is everything read from the environment.
 type config struct {
-	apiURL   string
-	apiToken string
-	mcpToken string
+	apiURL      string
+	apiToken    string
+	mcpToken    string
+	ingestURL   string
+	ingestToken string
 	// loc is PULS_TIME_ZONE; nil (unset) means the product API's own zone,
 	// learned from GET /v1/users (zone.go).
 	loc *time.Location
@@ -79,15 +81,20 @@ type config struct {
 
 func loadConfig(getenv func(string) string) (config, error) {
 	cfg := config{
-		apiURL:   strings.TrimSpace(getenv("PULS_API_URL")),
-		apiToken: getenv("PULS_API_TOKEN"),
-		mcpToken: getenv("PULS_MCP_TOKEN"),
+		apiURL:      strings.TrimSpace(getenv("PULS_API_URL")),
+		apiToken:    getenv("PULS_API_TOKEN"),
+		mcpToken:    getenv("PULS_MCP_TOKEN"),
+		ingestURL:   strings.TrimSpace(getenv("PULS_INGEST_URL")),
+		ingestToken: getenv("PULS_INGEST_TOKEN"),
 	}
 	if cfg.apiURL == "" {
 		cfg.apiURL = defaultAPIURL
 	}
 	if cfg.apiToken == "" {
 		return cfg, errors.New("PULS_API_TOKEN must be set (the product API's bearer token, from server/.env)")
+	}
+	if err := refusePlaceholder("PULS_INGEST_TOKEN", cfg.ingestToken); err != nil {
+		return cfg, err
 	}
 	userID, err := loadUserID(getenv("PULS_USER_ID"))
 	if err != nil {
@@ -191,6 +198,13 @@ func run(httpAddr string, logger *slog.Logger) error {
 	}
 	api = api.ForUser(cfg.userID)
 	svc := newService(api, cfg.loc)
+	if cfg.ingestURL != "" && cfg.ingestToken != "" {
+		ingestClient, err := NewIngestClient(cfg.ingestURL, cfg.ingestToken, nil)
+		if err != nil {
+			return err
+		}
+		svc.ingest = ingestClient
+	}
 	svc.log = logger
 	server := svc.newServer(version())
 

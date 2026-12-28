@@ -99,7 +99,7 @@ for hosts on the local network, where plain `http` is allowed.
 | `X-Batch-ID` | the header line's `batchID` | sent always | Convenience copy for logging and dedup before parsing. The reference server only logs a mismatch with the body. |
 | `X-User-ID` | a UUID | sent always | The user every row in the batch belongs to. Absent: the default user `5ea4d000-0000-4000-8000-000000000001`. Malformed: **400**. See [2.4](#24-user-identity). |
 | `X-Wake-ID` | a UUID | optional | The iOS wake (background delivery, scheduled task, foreground, manual) that produced the upload; joins server rows to the app's Background Activity export. Malformed: 400. |
-| `X-Wake-Trigger` | `observer` \| `backgroundProcessing` \| `backgroundRefresh` \| `backgroundContinued` \| `foreground` \| `manual` | optional | What woke the app. Stored verbatim, never validated. |
+| `X-Wake-Trigger` | `observer` \| `backgroundProcessing` \| `backgroundRefresh` \| `backgroundContinued` \| `remotePush` \| `foreground` \| `manual` | optional | What woke the app. Stored verbatim, never validated. |
 
 `Content-Length` is always set; the app does not use chunked transfer
 encoding.
@@ -778,7 +778,7 @@ signal, and `features` in the capabilities body is the explicit one).
 | Field | Meaning |
 |---|---|
 | `protocolVersions` | integers the receiver accepts in `X-Puls-Protocol` / `schemaVersion`. |
-| `features` | what the receiver implements beyond accepting a batch. Names are protocol vocabulary and append-only: `batches` (`POST /v1/batches`; always present), `stats`, `digest`, `uuids` (the endpoints below exist), `aggregates`, `activitySummaries`, `routes`, `series`, `profile` (that line type is **stored**, not merely accepted), `invitations` ([9.5](#95-v1invitations)), `surveys` (`POST /v1/surveys` exists: answers to a business's survey, described in `docs/business.md` and not part of this protocol). A receiver MUST accept every v1 line type regardless of what it advertises; `features` lets the app hide options whose data would be discarded. |
+| `features` | what the receiver implements beyond accepting a batch. Names are protocol vocabulary and append-only: `batches` (`POST /v1/batches`; always present), `stats`, `digest`, `uuids` (the endpoints below exist), `aggregates`, `activitySummaries`, `routes`, `series`, `profile` (that line type is **stored**, not merely accepted), `invitations` ([9.5](#95-v1invitations)), `pushSync` ([9.6](#96-on-demand-push-sync-v1push-v1syncrequest), advertised only when APNs is configured and the caller is allowed), `surveys` (`POST /v1/surveys` exists: answers to a business's survey, described in `docs/business.md` and not part of this protocol). A receiver MUST accept every v1 line type regardless of what it advertises; `features` lets the app hide options whose data would be discarded. |
 | `server`, `version` | free text naming the implementation and its build. |
 
 The endpoint sits behind bearer auth on purpose: the app's "Test connection"
@@ -849,7 +849,22 @@ it, and answer 403 to another. The app names its device in an `X-Device-ID`
 header when it tests a connection, so that a second phone can be told before
 anything is set up. The header is optional; a batch carries `deviceID` itself.
 
-### 9.6 `GET /healthz`
+### 9.6 On-demand push sync (`/v1/push/*`, `/v1/sync/request`)
+
+Optional silent-push sync endpoints for self-hosted receivers with APNs
+configured. A receiver that offers them adds `pushSync` to `features` only when
+APNs credentials are configured and the caller is permitted (not an invited or
+collection token):
+
+- `POST /v1/push/token` and `DELETE /v1/push/token` — register or remove the
+  device's APNs token (`device_id`, hex `token`, `environment`, optional
+  `bundle_id`).
+- `POST /v1/push/ack` — report the outcome (`synced`, `up_to_date`,
+  `phone_locked`, `paused`, `error`) for a silent-push `request_id`.
+- `POST /v1/sync/request` — trigger a silent push to the user's active devices
+  and wait up to `timeout_seconds` (1–25) for fresh uploads or acknowledgements.
+
+### 9.7 `GET /healthz`
 
 Not part of the protocol, but every receiver in this repository answers
 `{"ok":true}` without authentication for load balancers and the smoke test.

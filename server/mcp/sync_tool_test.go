@@ -1,0 +1,272 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+)
+
+func TestLoadConfigIngestPlaceholderRefused(t *testing.T) {
+	env := func(m map[string]string) func(string) string {
+		return func(k string) string { return m[k] }
+	}
+	if _, err := loadConfig(env(map[string]string{
+		"PULS_API_TOKEN":    "real-api-token",
+		"PULS_INGEST_URL":   "http://ingest:8080",
+		"PULS_INGEST_TOKEN": "change-me",
+	})); err == nil || !strings.Contains(err.Error(), "PULS_INGEST_TOKEN") {
+		t.Fatalf("placeholder PULS_INGEST_TOKEN err = %v, want placeholder error", err)
+	}
+	cfg, err := loadConfig(env(map[string]string{
+		"PULS_API_TOKEN":  "real-api-token",
+		"PULS_INGEST_URL": "http://ingest:8080",
+	}))
+	if err != nil {
+		t.Fatalf("empty PULS_INGEST_TOKEN err = %v, want nil", err)
+	}
+	if cfg.ingestToken != "" {
+		t.Errorf("ingestToken = %q, want empty", cfg.ingestToken)
+	}
+}
+
+func TestRequestSyncToolRegistrationAndAnnotations(t *testing.T) {
+	f := newFakeAPI(t)
+	s := f.service(t, "UTC")
+
+	ingestSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"request_id":"r1","sync_status":"up_to_date"}`))
+	}))
+	defer ingestSrv.Close()
+
+	ic, err := NewIngestClient(ingestSrv.URL, "ingest-secret", ingestSrv.Client())
+	if err != nil {
+		t.Fatalf("NewIngestClient: %v", err)
+	}
+	s.ingest = ic
+
+	server := s.newServer("test")
+	ctx := context.Background()
+	clientTransport, serverTransport := mcp.NewInMemoryTransports()
+	serverSession, err := server.Connect(ctx, serverTransport, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer serverSession.Close()
+
+	client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "0"}, nil)
+	session, err := client.Connect(ctx, clientTransport, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+
+	tools, err := session.ListTools(ctx, &mcp.ListToolsParams{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(toolNames(tools), "request_sync") {
+		t.Fatalf("request_sync missing from tools: %v", toolNames(tools))
+	}
+	for _, tool := range tools.Tools {
+		if tool.Name != "request_sync" {
+			continue
+		}
+		a := tool.Annotations
+		if a == nil {
+			t.Fatal("request_sync missing annotations")
+		}
+		if a.ReadOnlyHint {
+			t.Error("ReadOnlyHint = true, want false")
+		}
+		if !a.IdempotentHint {
+			t.Error("IdempotentHint = false, want true")
+		}
+		if a.DestructiveHint == nil || *a.DestructiveHint {
+			t.Errorf("DestructiveHint = %v, want false", a.DestructiveHint)
+		}
+		if a.OpenWorldHint == nil || !*a.OpenWorldHint {
+			t.Errorf("OpenWorldHint = %v, want true", a.OpenWorldHint)
+		}
+	}
+}
+
+func TestRequestSync_WithTypesAndAgeSeconds(t *testing.T) {
+	f := newFakeAPI(t)
+	now := time.Date(2026, 9, 7, 8, 0, 0, 0, time.UTC)
+	hrTs := now.Add(-45 * time.Second).UnixMilli()
+	bpm := "count/min"
+	hrVal := 68.5
+
+	f.respond("/v1/catalog/types", http.StatusOK, map[string]any{
+		"types": []CatalogType{
+			{Identifier: "HKQuantityTypeIdentifierHeartRate", Kind: "quantity", Unit: &bpm},
+			{Identifier: "HKQuantityTypeIdentifierBodyMass", Kind: "quantity"},
+		},
+	})
+	f.respond("/v1/metrics/latest", http.StatusOK, map[string]any{
+		"metrics": []LatestMetric{
+			{Identifier: "HKQuantityTypeIdentifierHeartRate", Unit: &bpm, Value: &hrVal, Timestamp: hrTs},
+		},
+	})
+
+	var gotAuth, gotUser string
+	var gotTimeout int
+	ingestSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		gotUser = r.Header.Get("X-User-ID")
+		var body struct {
+			TimeoutSeconds int `json:"timeout_seconds"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		gotTimeout = body.TimeoutSeconds
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"request_id":"req-1","sync_status":"synced","waited_ms":1200,"batches_received":2,"samples_received":40,"devices_pushed":1}`))
+	}))
+	defer ingestSrv.Close()
+
+	s := f.service(t, "UTC")
+	s.now = func() time.Time { return now }
+	ic, _ := NewIngestClient(ingestSrv.URL, "ingest-tok", ingestSrv.Client())
+	s.ingest = ic
+
+	tooHigh := 99
+	var out requestSyncOutput
+	res, _, err := s.requestSync(context.Background(), nil, requestSyncInput{
+		Types:          []string{"heart rate", "HKQuantityTypeIdentifierBodyMass"},
+		TimeoutSeconds: &tooHigh,
+	})
+	resultJSON(t, res, err, &out)
+
+	if gotAuth != "Bearer ingest-tok" {
+		t.Errorf("ingest auth = %q", gotAuth)
+	}
+	if gotUser != "" {
+		t.Errorf("ingest X-User-ID = %q, want empty for default user", gotUser)
+	}
+	if gotTimeout != 25 {
+		t.Errorf("timeout_seconds = %d, want clamped 25", gotTimeout)
+	}
+	if out.SyncStatus != "synced" || out.WaitedMS != 1200 || out.BatchesReceived != 2 || out.SamplesReceived != 40 {
+		t.Errorf("sync output = %+v", out)
+	}
+	if len(out.Metrics) != 1 || out.Metrics[0].AgeSeconds != 45 {
+		t.Errorf("metrics = %+v, want 1 metric with age_seconds=45", out.Metrics)
+	}
+	if len(out.Missing) != 1 || out.Missing[0] != "HKQuantityTypeIdentifierBodyMass" {
+		t.Errorf("missing = %v, want [HKQuantityTypeIdentifierBodyMass]", out.Missing)
+	}
+}
+
+func TestRequestSync_OmittedTypesFetchesCatalogQuantityMetrics(t *testing.T) {
+	f := newFakeAPI(t)
+	now := time.Date(2026, 9, 7, 8, 0, 0, 0, time.UTC)
+	ts := now.Add(-10 * time.Second).UnixMilli()
+	bpm := "count/min"
+	val := 72.0
+
+	f.respond("/v1/catalog/types", http.StatusOK, map[string]any{
+		"types": []CatalogType{
+			{Identifier: "HKQuantityTypeIdentifierHeartRate", Kind: "quantity"},
+			{Identifier: "HKCategoryTypeIdentifierSleepAnalysis", Kind: "category"},
+		},
+	})
+	var gotTypesParam string
+	f.routes["/v1/metrics/latest"] = func(w http.ResponseWriter, r *http.Request) {
+		gotTypesParam = r.URL.Query().Get("types")
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"metrics": []LatestMetric{
+				{Identifier: "HKQuantityTypeIdentifierHeartRate", Unit: &bpm, Value: &val, Timestamp: ts},
+			},
+		})
+	}
+
+	ingestSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"request_id":"req-2","sync_status":"up_to_date","waited_ms":500,"devices_pushed":1}`))
+	}))
+	defer ingestSrv.Close()
+
+	s := f.service(t, "UTC")
+	s.now = func() time.Time { return now }
+	ic, _ := NewIngestClient(ingestSrv.URL, "ingest-tok", ingestSrv.Client())
+	s.ingest = ic
+
+	var out requestSyncOutput
+	res, _, err := s.requestSync(context.Background(), nil, requestSyncInput{})
+	resultJSON(t, res, err, &out)
+
+	if gotTypesParam != "HKQuantityTypeIdentifierHeartRate" {
+		t.Errorf("latest types query = %q, want only quantity type", gotTypesParam)
+	}
+	if out.SyncStatus != "up_to_date" || len(out.Metrics) != 1 || out.Metrics[0].AgeSeconds != 10 {
+		t.Errorf("output = %+v", out)
+	}
+}
+
+func TestRequestSync_IngestErrorStillReturnsLastKnownMetrics(t *testing.T) {
+	f := newFakeAPI(t)
+	now := time.Date(2026, 9, 7, 8, 0, 0, 0, time.UTC)
+	ts := now.Add(-300 * time.Second).UnixMilli()
+	bpm := "count/min"
+	val := 61.0
+
+	f.respond("/v1/catalog/types", http.StatusOK, map[string]any{
+		"types": []CatalogType{
+			{Identifier: "HKQuantityTypeIdentifierHeartRate", Kind: "quantity", Unit: &bpm},
+			{Identifier: "HKQuantityTypeIdentifierBodyMass", Kind: "quantity"},
+		},
+	})
+	f.respond("/v1/metrics/latest", http.StatusOK, map[string]any{
+		"metrics": []LatestMetric{
+			{Identifier: "HKQuantityTypeIdentifierHeartRate", Unit: &bpm, Value: &val, Timestamp: ts},
+		},
+	})
+
+	// Closed test server simulates network failure to ingest.
+	deadSrv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	deadURL := deadSrv.URL
+	deadSrv.Close()
+
+	s := f.service(t, "UTC")
+	s.now = func() time.Time { return now }
+	ic, _ := NewIngestClient(deadURL, "ingest-tok", nil)
+	s.ingest = ic
+
+	var out requestSyncOutput
+	res, _, err := s.requestSync(context.Background(), nil, requestSyncInput{
+		Types: []string{"HKQuantityTypeIdentifierHeartRate"},
+	})
+	resultJSON(t, res, err, &out)
+
+	if out.SyncStatus != "ingest_error" {
+		t.Fatalf("sync_status = %q, want ingest_error", out.SyncStatus)
+	}
+	if out.Detail == "" {
+		t.Error("expected non-empty detail on ingest_error")
+	}
+	if len(out.Metrics) != 1 || out.Metrics[0].AgeSeconds != 300 {
+		t.Errorf("metrics = %+v, want last-known metric with age_seconds=300", out.Metrics)
+	}
+}
+
+func TestRequestSync_EnforcesPinnedUserScope(t *testing.T) {
+	f := newFakeAPI(t)
+	s := f.service(t, "UTC")
+	s.api = s.api.ForUser("11111111-1111-4111-8111-111111111111")
+	ic, _ := NewIngestClient("http://127.0.0.1:8080", "tok", nil)
+	s.ingest = ic
+
+	_, _, err := s.requestSync(context.Background(), nil, requestSyncInput{
+		User: "22222222-2222-4222-8222-222222222222",
+	})
+	wantToolError(t, err, "pinned")
+}

@@ -34,6 +34,7 @@ for a local stdio client or development.
 | `get_ecgs(start_date, end_date)` | ECG recordings: classification, average heart rate, symptoms. No voltage trace. |
 | `get_medications(start_date, end_date)` | Logged medication doses, with counts per medication and status. |
 | `get_state_of_mind(start_date, end_date)` | Logged moods: valence, classification, labels, associations. |
+| `request_sync(types?, timeout_seconds?)` | *Optional* (enabled only when `PULS_INGEST_URL` and `PULS_INGEST_TOKEN` are set): wakes the user's iPhone via silent push to sync all applied Apple Health types and returns the latest quantity readings (`metrics`) with `age_seconds`. |
 
 Resources: `pulshealth://guide` (the embedded [`guide.md`](guide.md), written
 for the model: data model, units, the iPhone + Watch double-counting rule,
@@ -45,7 +46,10 @@ Every tool but `list_users` takes an optional `user` — a `user_id` from
 answers for its own `PULS_USER_ID`. Naming anyone else needs the API's
 `PULS_MULTI_USER` on; otherwise the API's 403 reaches the model as a tool
 error. Per-user answers carry `user_id` whenever a user was named or the
-instance is pinned. Every tool is annotated read-only and idempotent.
+instance is pinned. Every read tool is annotated read-only and idempotent; the optional
+`request_sync` wake/write tool (only registered when both `PULS_INGEST_URL`
+and `PULS_INGEST_TOKEN` are configured) is annotated `readOnlyHint: false`,
+`openWorldHint: true`, and `idempotentHint: true`.
 `get_summary` is the one tool whose answer is markdown rather than JSON: the
 product API renders the page and the tool passes it on verbatim.
 
@@ -113,6 +117,8 @@ mode, pointed at `http://api:8081` over the internal network.
 | `PULS_TIME_ZONE` | Legacy fallback IANA zone. A selected user's `timeZone` from `GET /v1/users?user=...` takes precedence, including for OAuth callers. The selected user’s zone is refreshed for every incoming tool, resource, or prompt request and reused only within that request. For older APIs without per-user zones, an explicit setting wins; otherwise the API's top-level `timeZone` is used, falling back to UTC when absent. |
 | `TRUST_PROXY_HEADERS` | `--http` mode: whether the auth-failure limiter keys on the **last** `X-Forwarded-For` entry (the one a trusted proxy appended) instead of the TCP peer. Same switch, default (`false`) and spelling rule as ingest's and the API's: `true/false`, `1/0`, `yes/no`, `on/off`, any case; anything else stops startup. |
 | `PULS_USER_ID` | Optional. Pins this instance to one person: every API request names that user, and a tool call naming anyone else is refused without asking the API. Empty (the default) leaves the choice to each call, falling back to the API's own default user. Compose sets it from `PULS_MCP_USER_ID`. It binds stdio and the static token only: an OAuth access token is always pinned to its own `sub`. |
+| `PULS_INGEST_URL` | Optional. Base URL of `server/ingest` (e.g. `http://ingest:8080`). Together with `PULS_INGEST_TOKEN`, enables the `request_sync` wake tool. |
+| `PULS_INGEST_TOKEN` | Optional. Scoped bearer token for `server/ingest` `POST /v1/sync/request` (never falls back to `PULS_TOKEN` in Compose; refused if `change-me`). Required alongside `PULS_INGEST_URL` to enable `request_sync`. |
 
 ### HTTP endpoints (`--http`)
 
@@ -194,9 +200,11 @@ minutes; the viewer refuses the refresh at once.
   reverse proxy). Plain HTTP puts the token on the wire.
 - In stdio mode the client launches the binary; the token lives in the
   client's config file. Treat that file like `.env`.
-- The server is read-only by construction: there is no code path that
-  issues anything but `GET` to the product API, and no database credential
-  is ever present.
+- The server is read-only by default: there is no code path that issues
+  anything but `GET` to the product API, and no database credential is ever
+  present. Only when both `PULS_INGEST_URL` and `PULS_INGEST_TOKEN` are
+  explicitly configured does it register the optional `request_sync` tool,
+  which sends `POST /v1/sync/request` to `server/ingest` to wake the phone.
 - stdout is the stdio transport; all logging goes to stderr as JSON.
 
 ## Development

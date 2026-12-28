@@ -170,6 +170,14 @@ services:
       # on the same host that does not set the header. See server/README.md,
       # "Rate limiting".
       TRUST_PROXY_HEADERS: ${TRUST_PROXY_HEADERS:-false}
+      # Optional APNs credentials for on-demand silent-push HealthKit sync
+      # (POST /v1/sync/request). Leave all four empty to disable APNs cleanly.
+      # When enabled, mount your .p8 key file read-only via a compose override
+      # (e.g. `./apns:/run/apns:ro`) and point APNS_KEY_PATH at the mounted path.
+      APNS_KEY_PATH: ${APNS_KEY_PATH:-}
+      APNS_KEY_ID: ${APNS_KEY_ID:-}
+      APNS_TEAM_ID: ${APNS_TEAM_ID:-}
+      APNS_BUNDLE_ID: ${APNS_BUNDLE_ID:-${APNS_TOPIC:-}}
     ports:
       # Loopback by default. Put a TLS-terminating proxy in front of it
       # (reverse proxy, Tailscale Serve/Funnel, VPN) — the phone must reach
@@ -264,6 +272,11 @@ services:
       PULS_MCP_OAUTH_SECRET: ${PULS_MCP_OAUTH_SECRET:-}
       PULS_MCP_URL: ${PULS_MCP_URL:-}
       PULS_MCP_OAUTH_ISSUER: ${PULS_MCP_OAUTH_ISSUER:-${WEB_PUBLIC_URL:-}}
+      # Optional on-demand silent-push sync via server/ingest (request_sync tool).
+      # Explicitly opt-in: set both PULS_INGEST_URL (e.g. http://ingest:8080)
+      # and a scoped PULS_INGEST_TOKEN (no fallback to PULS_TOKEN).
+      PULS_INGEST_URL: ${PULS_INGEST_URL:-}
+      PULS_INGEST_TOKEN: ${PULS_INGEST_TOKEN:-}
     ports:
       # Loopback only: the token grants read access to the health data, so
       # publish it only through an HTTPS proxy, like the API (e.g.

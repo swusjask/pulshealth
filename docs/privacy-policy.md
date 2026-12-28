@@ -589,6 +589,10 @@ provider's responsibility are yours:
   with its token, or through the viewer's sign-in and consent screen if you
   turn that on — hands what it reads to that assistant's provider, under
   the provider's terms.
+- **Optional on-demand sync (APNs).** When self-hosting with optional on-demand
+  sync enabled, the app sends its APNs device token to your own server and
+  receives silent wake payloads (`content-available: 1` and a random request ID,
+  containing no health data) via Apple Push Notification service.
 
 ## If you use the developer's viewer
 

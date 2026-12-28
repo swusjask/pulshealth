@@ -58,6 +58,8 @@ type principal struct {
 	shared      bool
 	// invited marks a token that came with an invitation (invitations.go).
 	invited bool
+	// collection marks a pcm_ collection token (collection_keys.go).
+	collection bool
 	// boundDevice is the device that invitation belongs to, once it has one.
 	boundDevice string
 }
@@ -155,7 +157,7 @@ func (s *Server) authenticate(ctx context.Context, header, claimedUser string) (
 		if !collectionTokenValid(s.collectionKeys, got, claimedUser) {
 			return principal{}, rejectUnauthorized
 		}
-		return principal{userID: strings.ToLower(claimedUser)}, nil
+		return principal{userID: strings.ToLower(claimedUser), collection: true}, nil
 	}
 	if s.tokens == nil {
 		return principal{}, rejectUnauthorized
