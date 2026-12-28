@@ -268,7 +268,7 @@ final class SubscriptionStore {
     }
 
     func currentPolicy(forServer id: UUID) async -> SyncAccessPolicy {
-        await refreshEntitlements()
+        if await refreshEntitlements() { return .unrestricted }
         return policy(forServer: id)
     }
 

@@ -1186,6 +1186,30 @@ final class AppModelTests: XCTestCase {
         XCTAssertEqual(cancelled, 1)
     }
 
+    func testDisconnectCancelsASyncStuckOnADeadServer() async throws {
+        let access = FakeHealthAccess()
+        await access.set(stallSyncs: true)
+        let h = try await makeModel(flags: ["onboardingCompleted": true], access: access)
+        await h.model.start()
+        h.model.config.serverURL = URL(string: "http://127.0.0.1:9")!
+        h.model.config.authToken = "token"
+        h.model.config.userID = user
+        h.model.config.enabledTypes = [steps]
+        let applied = await h.model.applyDatabaseConfiguration()
+        XCTAssertTrue(applied)
+        let stuck = await eventually { await access.syncedTypes.contains(steps) }
+        XCTAssertTrue(stuck)
+        XCTAssertTrue(h.model.isSyncingAll)
+
+        let disconnected = await h.model.server.disconnect()
+
+        XCTAssertTrue(disconnected, h.model.lastErrorMessage ?? "")
+        XCTAssertFalse(h.model.isSyncingAll)
+        XCTAssertNil(h.model.server.destination)
+        let cancelled = await access.cancelledSyncs
+        XCTAssertEqual(cancelled, 1)
+    }
+
     func testDatabaseApplyClearsAnEmptiedTokenBeforeStartingObservers() async throws {
         let stored = SyncConfiguration(serverURL: mine, authToken: "old-token")
         let h = try await makeModel(flags: ["onboardingCompleted": true], stored: stored)

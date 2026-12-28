@@ -7,8 +7,10 @@ final class RegisAccessTests: XCTestCase {
     func testOwnerStoreSyncsEveryTypeAndAllHistory() async {
         let store = SubscriptionStore.owner()
         let policy = await store.currentPolicy()
+        let serverPolicy = await store.currentPolicy(forServer: ServerModel.firstID)
 
         XCTAssertEqual(policy, .unrestricted)
+        XCTAssertEqual(serverPolicy, .unrestricted)
         XCTAssertTrue(store.hasPro)
         XCTAssertNil(policy.earliestDate())
 

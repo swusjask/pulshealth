@@ -262,18 +262,8 @@ final class ServerModel: Identifiable {
             app.lastErrorMessage = "Finish setting up your server on the Connections tab and tap Apply to start its first sync."
             return false
         }
-        guard await connectionEditCanStart() else { return false }
+        guard !isUpdatingConnection else { return false }
         let submitted = config
-        if submitted.serverURL != nil {
-            let policy = await subscriptions.currentPolicy(forServer: id)
-            guard policy.allows(submitted) else {
-                app.showPro(.syncTypes)
-                return false
-            }
-        }
-        guard await connectionEditCanStart() else { return false }
-        isUpdatingConnection = true
-        defer { isUpdatingConnection = false }
         // Nothing applied now would be saved (the store is read-only this
         // process), and the empty configuration on screen is not the real one.
         guard !stateFileUnreadable else {
@@ -290,6 +280,23 @@ final class ServerModel: Identifiable {
             app.lastErrorMessage = "You already have a connection to this server as this user: \(other.name)."
             return false
         }
+        guard activeConnectionTests == 0 else {
+            app.lastErrorMessage = "A connection test is running. Nothing changed. Wait for it to finish, then try again."
+            return false
+        }
+        guard !continuedBackfillPending else {
+            app.lastErrorMessage = "A sync is running or waiting to start. Wait for it to finish, then try again."
+            return false
+        }
+        isUpdatingConnection = true
+        defer { isUpdatingConnection = false }
+        if submitted.serverURL != nil {
+            let policy = await subscriptions.currentPolicy(forServer: id)
+            guard policy.allows(submitted) else {
+                app.showPro(.syncTypes)
+                return false
+            }
+        }
         // Nothing is lost by putting a server where there is none.
         let confirmed = serverChangeConfirmed || (current == nil && identity != nil)
         if !confirmed, let change = await engine.serverIdentityChange(applying: submitted)
@@ -297,6 +304,7 @@ final class ServerModel: Identifiable {
             pendingServerChange = change
             return false
         }
+        guard await cancelRunningSyncForEdit() else { return false }
         let previousProfile = await engine.store.configuration.userProfilePayload
         guard await engine.configure(submitted, confirmServerIdentity: confirmed, clearAuthToken: clearAuthToken) else {
             app.lastErrorMessage = "The connection could not be saved. Wait for any sync or connection request to finish, then try again."
@@ -379,7 +387,7 @@ final class ServerModel: Identifiable {
             && activitySummaryState.computedThrough == nil
         guard !newTypes.isEmpty || !newAggregates.isEmpty || newRings else { return true }
         // Checked after the last await above, so nothing can start a sync
-        // between this and `isSyncingAll = true` below; and only once there is
+        // between this and `startSyncAll` below; and only once there is
         // new work, so an Apply that enabled nothing new says nothing.
         guard !isSyncingAll, !continuedBackfillPending else {
             app.lastErrorMessage = "A sync is running. The history of the new types is sent on the next Sync Now."
@@ -422,7 +430,7 @@ final class ServerModel: Identifiable {
                     }
                 }
             }
-            await engine.finishWake(wake, outcome: finished ? .completed : .expired)
+            await engine.finishWake(wake, outcome: Task.isCancelled ? .expired : (finished ? .completed : .expired))
         }
         return true
     }
@@ -451,9 +459,18 @@ final class ServerModel: Identifiable {
     /// profile, preserving unrelated settings drafts and without starting a
     /// sync or requesting Health permissions.
     func updateAppliedProfile(_ profile: AccountProfile) async -> Bool {
-        guard await connectionEditCanStart(), !stateFileUnreadable else { return false }
+        guard !isUpdatingConnection, !stateFileUnreadable else { return false }
+        guard activeConnectionTests == 0 else {
+            app.lastErrorMessage = "A connection test is running. Nothing changed. Wait for it to finish, then try again."
+            return false
+        }
+        guard !continuedBackfillPending else {
+            app.lastErrorMessage = "A sync is running or waiting to start. Wait for it to finish, then try again."
+            return false
+        }
         isUpdatingConnection = true
         defer { isUpdatingConnection = false }
+        guard await cancelRunningSyncForEdit() else { return false }
         var updated = appliedConfig
         updated.userName = profile.name
         updated.userEmail = profile.email
@@ -521,13 +538,22 @@ final class ServerModel: Identifiable {
     /// Forgets this server's key and progress on the iPhone. What it has already
     /// stays there. `AppModel.remove` drops it from the list.
     func disconnect() async -> Bool {
-        guard await connectionEditCanStart(), let destination else { return false }
+        guard !isUpdatingConnection, let destination else { return false }
         guard !stateFileUnreadable else {
             app.lastErrorMessage = StateUnreadableNotice.message
             return false
         }
+        guard activeConnectionTests == 0 else {
+            app.lastErrorMessage = "A connection test is running. Nothing changed. Wait for it to finish, then try again."
+            return false
+        }
+        guard !continuedBackfillPending else {
+            app.lastErrorMessage = "A sync is running or waiting to start. Wait for it to finish, then try again."
+            return false
+        }
         isUpdatingConnection = true
         defer { isUpdatingConnection = false }
+        guard await cancelRunningSyncForEdit() else { return false }
         do {
             try await engine.unpairDestination(id: destination.id)
             app.defaults.removeObject(forKey: AppModel.profileClearKey(destination.id))
@@ -547,18 +573,22 @@ final class ServerModel: Identifiable {
         }
     }
 
-    /// A server change outranks a running sync-all: it cancels the run and
-    /// waits for it to stop. Nothing is lost, because anchors move only after
-    /// the server acks a batch. Waiting the run out instead could take minutes
-    /// against a dead server (every pack walks the retry ladder), and each
-    /// return to the app starts a new foreground run, so the edit never got in.
-    private func connectionEditCanStart() async -> Bool {
-        guard !isUpdatingConnection else { return false }
+    /// A validated server change outranks a running sync-all: it cancels the
+    /// run and waits for it to stop. Callers reserve `isUpdatingConnection`
+    /// before awaiting so no second edit or sync-all can start in the meantime.
+    private func cancelRunningSyncForEdit() async -> Bool {
+        guard activeConnectionTests == 0 else {
+            app.lastErrorMessage = "A connection test is running. Nothing changed. Wait for it to finish, then try again."
+            return false
+        }
+        guard !continuedBackfillPending else {
+            app.lastErrorMessage = "A sync is running or waiting to start. Wait for it to finish, then try again."
+            return false
+        }
         if let running = syncAllTask {
             await engine.eventLog.log(.info, "Server change requested; stopping the running sync")
             running.cancel()
             await running.value
-            guard !isUpdatingConnection else { return false }
         }
         guard activeConnectionTests == 0 else {
             app.lastErrorMessage = "A connection test is running. Nothing changed. Wait for it to finish, then try again."
@@ -718,18 +748,22 @@ final class ServerModel: Identifiable {
                     await engine.syncAllEnabled(reason: .incremental)
                 }
             }
-            await engine.finishWake(wake, outcome: finished ? .completed : .expired)
+            await engine.finishWake(wake, outcome: Task.isCancelled ? .expired : (finished ? .completed : .expired))
         }
     }
 
     /// The periodic catch-up, for every server but the first, which the
-    /// scheduler runs itself. Cancelled when iOS takes the time back.
+    /// scheduler runs itself. Cancelled when iOS takes the time back or a
+    /// server change stops it.
     func catchUpInBackground(_ trigger: WakeTrigger) async {
         guard configured, await engine.isHealthDataAccessible() else { return }
-        let wake = await engine.beginWake(trigger, detail: trigger == .backgroundRefresh ? "refresh" : "catch-up sync")
-        await WakeScope.$current.withValue(wake) { await engine.syncAllEnabled(reason: .incremental) }
-        await engine.store.persistNow()
-        await engine.finishWake(wake, outcome: Task.isCancelled ? .expired : .completed)
+        guard !isUpdatingConnection, !isSyncingAll else { return }
+        await runSyncAll { [engine] in
+            let wake = await engine.beginWake(trigger, detail: trigger == .backgroundRefresh ? "refresh" : "catch-up sync")
+            await WakeScope.$current.withValue(wake) { await engine.syncAllEnabled(reason: .incremental) }
+            await engine.store.persistNow()
+            await engine.finishWake(wake, outcome: Task.isCancelled ? .expired : .completed)
+        }
     }
 
     func startBackfill() async {
@@ -757,7 +791,7 @@ final class ServerModel: Identifiable {
                     await engine.syncAllEnabled(reason: .backfill)
                 }
             }
-            await engine.finishWake(wake, outcome: finished ? .completed : .expired)
+            await engine.finishWake(wake, outcome: Task.isCancelled ? .expired : (finished ? .completed : .expired))
         }
     }
 
