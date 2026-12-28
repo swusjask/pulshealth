@@ -36,4 +36,18 @@ enum ProtectedData {
             return true
         } catch { return false }
     }
+
+    static func canReadActivitySummary(in store: HKHealthStore) async -> Bool {
+        do {
+            _ = try await ReadableHistory.withTimeout(.seconds(3)) {
+                let calendar = ActivitySummaryCalendar.gregorian(.current)
+                var comps = calendar.dateComponents([.era, .year, .month, .day], from: Date())
+                comps.calendar = calendar
+                let predicate = HKQuery.predicate(forActivitySummariesBetweenStart: comps, end: comps)
+                let query = HKActivitySummaryQueryDescriptor(predicate: predicate)
+                return try await query.result(for: store).count
+            }
+            return true
+        } catch { return false }
+    }
 }

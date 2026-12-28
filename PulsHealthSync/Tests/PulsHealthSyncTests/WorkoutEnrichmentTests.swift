@@ -606,6 +606,29 @@ actor FlakyTransport: SyncTransport {
         #expect(state.totalWorkoutsUploaded == 0)
         #expect(state.totalBatchesUploaded == 2, "only the acked chunks were recorded")
     }
+
+    @Test func uploadWorkoutEnrichmentReportsWakeBatchesAndBytes() async throws {
+        let dir = makeDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = SyncStateStore(directory: dir, tokenStore: InMemoryTokenStore())
+        let engine = HealthSyncEngine(
+            store: store, eventLog: SyncEventLog(directory: dir), wakeLog: WakeLog(directory: dir))
+        let transport = RecordingTransport()
+        let end = Date(timeIntervalSince1970: 5_000_000)
+        let batches = [seriesBatch(points: 2_000), seriesBatch(points: 1_500)]
+
+        let wake = await engine.beginWake(.observer, detail: "enrichment telemetry")
+        try await WakeScope.$current.withValue(wake) {
+            try await engine.uploadWorkoutEnrichment(.streams, batches: batches, workoutEnd: end, transport: transport)
+        }
+        await engine.finishWake(wake, outcome: .completed)
+
+        let record = try #require(await engine.wakeLog.recent(limit: 10).first { $0.id == wake.id })
+        #expect(record.batches == 2)
+        #expect(record.samples == 3_500)
+        #expect(record.bytes == 2)
+        #expect(record.types == ["workout:streams"])
+    }
 }
 
 // MARK: - Content-aware stream uploads

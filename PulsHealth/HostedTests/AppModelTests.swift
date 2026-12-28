@@ -29,6 +29,8 @@ final class AppModelTests: XCTestCase {
         private(set) var determined: Set<String> = []
         private(set) var requests: [[String]] = []
         private(set) var syncedTypes: [String] = []
+        private(set) var startObservingCalls = 0
+        private(set) var callOrder: [String] = []
         var answer: HealthAccessRequestOutcome = .answered
         var unlisted: Set<String> = []
         private var pauseNext = false
@@ -59,7 +61,8 @@ final class AppModelTests: XCTestCase {
         }
 
         func authorizationNeeded(for identifiers: [String], includeRoutes: Bool?) -> Bool {
-            !Set(identifiers).isSubset(of: determined)
+            callOrder.append("authorizationNeeded")
+            return !Set(identifiers).isSubset(of: determined)
                 || (asksForRoutes(identifiers, includeRoutes) && !routesDetermined)
         }
 
@@ -79,7 +82,10 @@ final class AppModelTests: XCTestCase {
             return answer
         }
 
-        func startObserving() {}
+        func startObserving() {
+            startObservingCalls += 1
+            callOrder.append("startObserving")
+        }
         func refreshReadableHistory(force: Bool) -> [String: Date] { [:] }
         func syncTypes(_ identifiers: [String], reason: SyncReason) async {
             syncedTypes += identifiers
@@ -2502,6 +2508,55 @@ extension AppModelTests {
         attachment.lifetime = .keepAlways
         add(attachment)
         window.isHidden = true
+    }
+
+    func testConnectedServerStartsObservingBeforeAuthorizationCheck() async throws {
+        let h = try await makeModel(
+            flags: ["onboardingCompleted": true, "authorizationRequested": true],
+            stored: SyncConfiguration(enabledTypes: [steps], serverURL: mine, authToken: "own", userID: user))
+        await h.model.start()
+
+        let calls = await h.access.startObservingCalls
+        let order = await h.access.callOrder
+        XCTAssertEqual(calls, 1)
+        let observeIndex = try XCTUnwrap(order.firstIndex(of: "startObserving"))
+        let authIndex = try XCTUnwrap(order.firstIndex(of: "authorizationNeeded"))
+        XCTAssertLessThan(observeIndex, authIndex)
+    }
+
+    func testConnectedServerHealsMissingAuthorizationRequestedDespiteUndeterminedType() async throws {
+        let h = try await makeModel(
+            flags: ["onboardingCompleted": true],
+            stored: SyncConfiguration(enabledTypes: [steps], serverURL: mine, authToken: "own", userID: user))
+        await h.model.start()
+
+        XCTAssertTrue(h.model.authorizationRequested)
+        XCTAssertTrue(h.defaults.bool(forKey: "authorizationRequested"))
+        let calls = await h.access.startObservingCalls
+        XCTAssertEqual(calls, 1)
+    }
+
+    func testFreshInstallDoesNotHealAuthorizationRequestedOrStartObserving() async throws {
+        let h = try await makeModel()
+        await h.model.start()
+
+        XCTAssertFalse(h.model.authorizationRequested)
+        XCTAssertFalse(h.defaults.bool(forKey: "authorizationRequested"))
+        let calls = await h.access.startObservingCalls
+        XCTAssertEqual(calls, 0)
+    }
+
+    func testSyncNowUsesAppliedConfigurationWhenDraftTypesAreCleared() async throws {
+        let h = try await makeModel(
+            flags: ["onboardingCompleted": true, "authorizationRequested": true],
+            stored: SyncConfiguration(enabledTypes: [steps], serverURL: mine, authToken: "own", userID: user))
+        await h.model.start()
+        h.model.config.enabledTypes = []
+
+        await h.model.server.syncNow(trigger: "manual")
+
+        let wakes = await h.engine.wakeLog.recent(limit: 10)
+        XCTAssertTrue(wakes.contains { $0.trigger == .manual && $0.detail == "manual" })
     }
 }
 

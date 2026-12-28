@@ -734,8 +734,7 @@ final class ServerModel: Identifiable {
             if trigger != "foreground" { app.showPro(syncProContext) }
             return
         }
-        guard !isUpdatingConnection, !isSyncingAll, !continuedBackfillPending, config.serverURL != nil,
-              !config.observedTypeIdentifiers.isEmpty else { return }
+        guard !isUpdatingConnection, !isSyncingAll, !continuedBackfillPending, configured else { return }
         // "foreground" = scenePhase became active; everything else (Sync Now,
         // pull-to-refresh) is user-driven.
         let wakeTrigger: WakeTrigger = trigger == "foreground" ? .foreground : .manual

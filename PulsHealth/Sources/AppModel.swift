@@ -526,15 +526,19 @@ final class AppModel {
         Task { await registerPushTokenIfAvailable() }
         if !subscriptions.hasPro { export.draft.range = .last30Days }
         authorizationRequested = defaults.bool(forKey: "authorizationRequested")
+        if servers.contains(where: { !$0.stateFileUnreadable && $0.configured }) {
+            markAuthorizationRequested()
+        }
+        var startedObserving = false
+        await startObservingIfAuthorized(startedObserving: &startedObserving)
         // Don't trust the one-shot flag alone: types added to the catalog after
         // the first grant (or an interrupted permission sheet) stay notDetermined
         // and make their syncs fail until access is requested again.
         await refreshNeedsAuthorization()
         // Not awaited: it is one HealthKit round trip, which has been seen to
-        // stall for up to its ten-second timeout, and the observer
-        // registration at the end of this method must not wait behind it on
-        // a background launch. Nothing here needs the answer; the
-        // foreground sync asks again before it claims anything.
+        // stall for up to its ten-second timeout, and later launch steps must
+        // not wait behind it on a background launch. Nothing here needs the
+        // answer; the foreground sync asks again before it claims anything.
         Task { await refreshReadableHistory() }
         // Heal installs where the flag was never written because access was
         // already determined when Apply ran (older builds only set it after an
@@ -581,9 +585,13 @@ final class AppModel {
             defaults.removeObject(forKey: Self.profileClearPendingKey)
         }
 
-        if authorizationRequested {
-            for server in servers { await server.healthAccess.startObserving() }
-        }
+        await startObservingIfAuthorized(startedObserving: &startedObserving)
+    }
+
+    private func startObservingIfAuthorized(startedObserving: inout Bool) async {
+        guard authorizationRequested, !startedObserving else { return }
+        startedObserving = true
+        for server in servers { await server.healthAccess.startObserving() }
     }
 
     // MARK: - Reminders

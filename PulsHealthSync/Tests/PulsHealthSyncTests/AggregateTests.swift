@@ -362,6 +362,160 @@ import Testing
             .reduce(0) { $0 + month.index(of: $1.end) - month.index(of: $1.start) }
         #expect(buckets >= 3, "coarse intervals still get a usable series")
     }
+
+    // MARK: Stale aggregate catch-up
+
+    @Test func isBehindSettledBoundaryCoversSettleAndRetryBoundaries() {
+        let day0 = utc.date(from: DateComponents(year: 2026, month: 6, day: 1))!
+        let day1 = utc.date(from: DateComponents(year: 2026, month: 6, day: 2))!
+        let day2 = utc.date(from: DateComponents(year: 2026, month: 6, day: 3))!
+        let b = AggregateBucketing(anchor: day0, intervalValue: 1, intervalUnit: .day, calendar: utc)
+        let settleDelay: TimeInterval = 3_600
+
+        #expect(!AggregateSchedule.isBehindSettledBoundary(
+            startDate: day0, computedThrough: nil, lastAttemptAt: nil,
+            settleDelay: settleDelay, now: day0.addingTimeInterval(12 * 3_600), bucketing: b))
+        #expect(!AggregateSchedule.isBehindSettledBoundary(
+            startDate: day0, computedThrough: nil, lastAttemptAt: nil,
+            settleDelay: settleDelay, now: day1.addingTimeInterval(3_599), bucketing: b))
+        #expect(AggregateSchedule.isBehindSettledBoundary(
+            startDate: day0, computedThrough: nil, lastAttemptAt: nil,
+            settleDelay: settleDelay, now: day1.addingTimeInterval(3_600), bucketing: b))
+        #expect(!AggregateSchedule.isBehindSettledBoundary(
+            startDate: day0, computedThrough: day1, lastAttemptAt: nil,
+            settleDelay: settleDelay, now: day2.addingTimeInterval(1_800), bucketing: b))
+        #expect(AggregateSchedule.isBehindSettledBoundary(
+            startDate: day0, computedThrough: day1, lastAttemptAt: nil,
+            settleDelay: settleDelay, now: day2.addingTimeInterval(3_600), bucketing: b))
+        #expect(!AggregateSchedule.isBehindSettledBoundary(
+            startDate: day0, computedThrough: day2, lastAttemptAt: nil,
+            settleDelay: settleDelay, now: day2.addingTimeInterval(7_200), bucketing: b))
+
+        let pastSettle = day2.addingTimeInterval(7_200)
+        #expect(!AggregateSchedule.isBehindSettledBoundary(
+            startDate: day0, computedThrough: day1,
+            lastAttemptAt: pastSettle.addingTimeInterval(-3_599),
+            settleDelay: settleDelay, now: pastSettle, bucketing: b))
+        #expect(AggregateSchedule.isBehindSettledBoundary(
+            startDate: day0, computedThrough: day1,
+            lastAttemptAt: pastSettle.addingTimeInterval(-3_600),
+            settleDelay: settleDelay, now: pastSettle, bucketing: b))
+    }
+
+    @Test func engineAggregateStalenessRespectsLastAttemptTimestamps() {
+        let day0 = utc.date(from: DateComponents(year: 2026, month: 6, day: 1))!
+        let day1 = utc.date(from: DateComponents(year: 2026, month: 6, day: 2))!
+        let day2 = utc.date(from: DateComponents(year: 2026, month: 6, day: 3))!
+        let agg = AggregateConfig(
+            typeIdentifier: "HKQuantityTypeIdentifierBodyMass", function: .average,
+            intervalValue: 1, intervalUnit: .day, settleDelay: 3_600)
+        let now = day2.addingTimeInterval(7_200)
+
+        var state = AggregateSyncState(configID: agg.id)
+        state.computedThrough = day1
+
+        state.lastComputedAt = now.addingTimeInterval(-1_800)
+        #expect(!HealthSyncEngine.isAggregateBehindSettledBoundary(
+            agg, state: state, defaultStartDate: day0, calendar: utc, now: now))
+
+        state.lastComputedAt = now.addingTimeInterval(-7_200)
+        state.lastErrorAt = now.addingTimeInterval(-600)
+        #expect(!HealthSyncEngine.isAggregateBehindSettledBoundary(
+            agg, state: state, defaultStartDate: day0, calendar: utc, now: now))
+
+        state.lastErrorAt = now.addingTimeInterval(-3_600)
+        state.lastFullRecomputeAt = now.addingTimeInterval(-300)
+        #expect(!HealthSyncEngine.isAggregateBehindSettledBoundary(
+            agg, state: state, defaultStartDate: day0, calendar: utc, now: now))
+
+        state.lastFullRecomputeAt = now.addingTimeInterval(-7_200)
+        #expect(!HealthSyncEngine.isAggregateBehindSettledBoundary(
+            agg, state: state, defaultStartDate: day0,
+            lastObserverAttemptAt: now.addingTimeInterval(-120), calendar: utc, now: now))
+
+        #expect(HealthSyncEngine.isAggregateBehindSettledBoundary(
+            agg, state: state, defaultStartDate: day0,
+            lastObserverAttemptAt: now.addingTimeInterval(-3_600), calendar: utc, now: now))
+    }
+
+    @Test func observerWakeRefreshesStaleAggregatesAndThrottlesEarlyExits() async {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("puls-stale-agg-\(UUID())", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let engine = HealthSyncEngine(
+            store: SyncStateStore(directory: dir, tokenStore: InMemoryTokenStore()),
+            eventLog: SyncEventLog(directory: dir),
+            wakeLog: WakeLog(directory: dir))
+        let now = Date()
+        let start = Calendar.current.date(byAdding: .day, value: -14, to: now)!
+        let staleMark = Calendar.current.date(byAdding: .day, value: -2, to: now)!
+        let oldAttempt = now.addingTimeInterval(-7_200)
+
+        let burstAgg = AggregateConfig(
+            typeIdentifier: "HKQuantityTypeIdentifierHeartRate", function: .average,
+            intervalValue: 1, intervalUnit: .day, settleDelay: 0)
+        let staleAgg = AggregateConfig(
+            typeIdentifier: "HKQuantityTypeIdentifierBodyMass", function: .average,
+            intervalValue: 1, intervalUnit: .day, settleDelay: 0)
+        let unbackfilledAgg = AggregateConfig(
+            typeIdentifier: "HKQuantityTypeIdentifierVO2Max", function: .average,
+            intervalValue: 1, intervalUnit: .day, settleDelay: 0)
+        let overdueFullAgg = AggregateConfig(
+            typeIdentifier: "HKQuantityTypeIdentifierHeight", function: .average,
+            intervalValue: 1, intervalUnit: .day, settleDelay: 0)
+
+        var config = SyncConfiguration(
+            enabledTypes: [], startDate: start,
+            aggregates: [burstAgg, staleAgg, unbackfilledAgg, overdueFullAgg])
+        config.observerCoalesceWindow = 0
+        await engine.configure(config)
+
+        for agg in [burstAgg, staleAgg] {
+            await engine.store.updateAggregate(agg.id) {
+                $0.computedThrough = staleMark
+                $0.lastComputedAt = oldAttempt
+                $0.lastFullRecomputeAt = oldAttempt
+            }
+        }
+        await engine.store.updateAggregate(overdueFullAgg.id) {
+            $0.computedThrough = staleMark
+            $0.lastComputedAt = oldAttempt
+            $0.lastFullRecomputeAt = now.addingTimeInterval(-35 * 86_400)
+        }
+
+        actor Recorder {
+            var synced: [UUID] = []
+            func record(_ id: UUID) { synced.append(id) }
+        }
+        let recorder = Recorder()
+        await engine.useObserverTestSeams(runner: { _, _, body in await body(); return true })
+        await engine.useAggregateSyncHook { agg in await recorder.record(agg.id) }
+
+        let first = ObserverCoalescerTests.Delivery()
+        await engine.enqueueObserverUpdate(
+            types: [burstAgg.typeIdentifier], completion: first.completion)
+        for _ in 0..<2_000 where first.count == 0 {
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(first.count == 1)
+        let firstRun = await recorder.synced
+        #expect(firstRun.filter { $0 == burstAgg.id }.count == 1, "burst type ran once")
+        #expect(firstRun.filter { $0 == staleAgg.id }.count == 1, "stale aggregate caught up")
+        #expect(!firstRun.contains(unbackfilledAgg.id), "initial backfill deferred out of observer wake")
+        #expect(!firstRun.contains(overdueFullAgg.id), "30-day full recompute deferred out of observer wake")
+
+        // Second immediate wake: staleAgg returned without advancing computedThrough,
+        // so the in-memory attempt throttle must prevent a retry storm.
+        let second = ObserverCoalescerTests.Delivery()
+        await engine.enqueueObserverUpdate(
+            types: [burstAgg.typeIdentifier], completion: second.completion)
+        for _ in 0..<2_000 where second.count == 0 {
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(second.count == 1)
+        let secondRun = await recorder.synced
+        #expect(secondRun.filter { $0 == staleAgg.id }.count == 1, "throttled on immediate repeat wake")
+    }
 }
 
 // MARK: - Wire format

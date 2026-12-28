@@ -325,7 +325,13 @@ entitlements): set `DEVELOPMENT_TEAM` in `PulsHealth/Config/Local.xcconfig`.
   ahead of the daily totals, which can use up the wake's time: two days back,
   a week where the phases have not got that far,
   and it never moves or opens the phases' watermarks. What it owes is saved to
-  disk (`WorkoutEnrichmentState.recent`) before it starts.
+  disk (`WorkoutEnrichmentState.recent`) before it starts. When workouts and
+  routes are enabled, the multi-type observer also observes
+  `HKSeriesType.workoutRoute()`; a route delivery persists
+  `routeObserverCheckPending` ahead of the lock check and runs a single-flight
+  anchored route probe (`routeObserverAnchorData`) so a late Watch GPS route
+  arriving after the six-hour window still wakes the app without causing
+  registration-noise rescans.
 - **Recent data first, on an anchor of its own.** A nil-anchor sweep returns
   history roughly oldest first, so every sweep entry point first runs a
   recent-window pass (`RecentSampleWindow`, `SweepPass.recent`) over types

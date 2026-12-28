@@ -105,8 +105,8 @@ extension SyncConfiguration {
 enum RecentWorkoutSchedule {
     /// How far back a pass looks when the ordinary phase is up to date.
     static let window: TimeInterval = 2 * 86_400
-    /// The Watch can hand over a route after its workout, and nothing wakes the
-    /// app for that, so later wakes look again for this long.
+    /// The Watch can hand over a route after its workout; keep re-checking for
+    /// this long alongside the dedicated `HKWorkoutRoute` observer.
     static let followUp: TimeInterval = 6 * 3_600
     static let followUpInterval: TimeInterval = 15 * 60
 
@@ -579,6 +579,7 @@ extension HealthSyncEngine {
             let points = batch.routes.reduce(0) { $0 + $1.points.count }
                 + batch.series.reduce(0) { $0 + $1.points.count }
             await store.recordWorkoutEnrichmentBatch(kind, payloads: points, bytes: result.bytesSent)
+            await reportWakeBatch(type: "workout:\(kind.rawValue)", samples: points, deletions: 0, bytes: result.bytesSent)
         }
     }
 

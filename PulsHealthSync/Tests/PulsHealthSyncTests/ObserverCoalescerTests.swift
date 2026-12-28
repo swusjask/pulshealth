@@ -1,4 +1,5 @@
 import Foundation
+import HealthKit
 import Testing
 @testable import PulsHealthSync
 
@@ -266,6 +267,209 @@ import Testing
         #expect(await eventually { delivery.count == 1 })
         #expect(await eventually { await observerWakes(engine).first?.outcome == .skippedLocked })
     }
+
+    @Test func observedSampleTypesIncludesWorkoutRouteOnlyWhenWorkoutsAndRoutesEnabled() {
+        var enabled = SyncConfiguration(
+            enabledTypes: [HealthTypeCatalog.workoutIdentifier], includeWorkoutRoutes: true)
+        let withRoutes = HealthSyncEngine.observedSampleTypes(for: enabled)
+        #expect(withRoutes[HKSeriesType.workoutRoute()] == HealthTypeCatalog.workoutRouteObserverIdentifier)
+        #expect(!HealthTypeCatalog.definitions.contains { $0.identifier == HealthTypeCatalog.workoutRouteObserverIdentifier })
+
+        enabled.includeWorkoutRoutes = false
+        #expect(HealthSyncEngine.observedSampleTypes(for: enabled)[HKSeriesType.workoutRoute()] == nil)
+
+        let noWorkouts = SyncConfiguration(
+            enabledTypes: ["HKQuantityTypeIdentifierStepCount"], includeWorkoutRoutes: true)
+        #expect(HealthSyncEngine.observedSampleTypes(for: noWorkouts)[HKSeriesType.workoutRoute()] == nil)
+    }
+
+    @Test func workoutRouteRegistrationNoiseDoesNotTriggerRouteRescan() async {
+        let engine = await makeEngine(window: 0, enabled: [HealthTypeCatalog.workoutIdentifier])
+        var config = await engine.store.configuration
+        config.includeWorkoutRoutes = true
+        await engine.configure(config)
+
+        let oldTime = Date().addingTimeInterval(-8 * 3_600)
+        await engine.store.advanceWorkoutEnrichmentWatermark(.routes, to: oldTime)
+        await engine.store.noteWorkoutsArrived(.routes, at: oldTime)
+        await engine.store.finishRecentWorkoutPass(.routes, workouts: [], at: oldTime.addingTimeInterval(60))
+        await engine.store.recordRouteObserverCheck(newAnchorData: Data("seed".utf8))
+        await engine.useRouteObserverProbe { _ in
+            HealthSyncEngine.RouteObserverProbeResult(addedEndDates: [], newAnchorData: Data("v2".utf8))
+        }
+
+        let delivery = Delivery()
+        await engine.enqueueObserverUpdate(
+            types: [HealthTypeCatalog.workoutRouteObserverIdentifier], completion: delivery.completion)
+        #expect(await eventually { delivery.count == 1 })
+        #expect(await eventually { await observerWakes(engine).first?.outcome == .completed })
+
+        let state = await engine.store.workoutEnrichmentState(.routes)
+        #expect(!RecentWorkoutSchedule.isDue(state.recent, now: Date()))
+        #expect(state.routeObserverAnchorData == Data("v2".utf8))
+        #expect(state.routeObserverCheckPending == nil)
+        #expect(await engine.store.typeStates[HealthTypeCatalog.workoutRouteObserverIdentifier] == nil)
+    }
+
+    @Test func lockedWorkoutRouteDeliverySurvivesUntilNextUnlockedWake() async {
+        let engine = await makeEngine(window: 0, enabled: [HealthTypeCatalog.workoutIdentifier])
+        var config = await engine.store.configuration
+        config.includeWorkoutRoutes = true
+        await engine.configure(config)
+
+        let oldTime = Date().addingTimeInterval(-8 * 3_600)
+        await engine.store.noteWorkoutsArrived(.routes, at: oldTime)
+        await engine.store.finishRecentWorkoutPass(.routes, workouts: [], at: oldTime.addingTimeInterval(60))
+        await engine.store.recordRouteObserverCheck(newAnchorData: Data("seed".utf8))
+        await engine.useRouteObserverProbe { _ in
+            HealthSyncEngine.RouteObserverProbeResult(
+                addedEndDates: [Date()], newAnchorData: Data("after-route".utf8))
+        }
+
+        // Route arrives while device is locked: skippedLocked, but durable flag persists.
+        await engine.useProtectedData(false)
+        let lockedDelivery = Delivery()
+        await engine.enqueueObserverUpdate(
+            types: [HealthTypeCatalog.workoutRouteObserverIdentifier], completion: lockedDelivery.completion)
+        #expect(await eventually { lockedDelivery.count == 1 })
+        #expect(await eventually { await observerWakes(engine).first?.outcome == .skippedLocked })
+        #expect(await engine.store.workoutEnrichmentState(.routes).routeObserverCheckPending == true)
+
+        // Later unlocked wake for an unrelated type runs the pending route probe and marks routes due.
+        await engine.useProtectedData(true)
+        let unlockedDelivery = Delivery()
+        await engine.enqueueObserverUpdate(
+            types: ["HKQuantityTypeIdentifierHeartRate"], completion: unlockedDelivery.completion)
+        #expect(await eventually { unlockedDelivery.count == 1 })
+        #expect(await eventually { await observerWakes(engine).count == 2 })
+
+        let state = await engine.store.workoutEnrichmentState(.routes)
+        #expect(RecentWorkoutSchedule.isDue(state.recent, now: Date()))
+        #expect(state.routeObserverAnchorData == Data("after-route".utf8))
+        #expect(state.routeObserverCheckPending == nil)
+    }
+
+    @Test func lockedRouteDeliveryDuringInFlightProbeIsNotErased() async {
+        let engine = await makeEngine(window: 0, enabled: [HealthTypeCatalog.workoutIdentifier])
+        var config = await engine.store.configuration
+        config.includeWorkoutRoutes = true
+        await engine.configure(config)
+
+        let oldTime = Date().addingTimeInterval(-8 * 3_600)
+        await engine.store.noteWorkoutsArrived(.routes, at: oldTime)
+        await engine.store.finishRecentWorkoutPass(.routes, workouts: [], at: oldTime.addingTimeInterval(60))
+        await engine.store.recordRouteObserverCheck(newAnchorData: Data("a0".utf8))
+
+        actor ProbeGate {
+            var calls = 0
+            var firstEntered = false
+            private var releaseFirst: CheckedContinuation<Void, Never>?
+
+            func enterFirst() async {
+                calls += 1
+                firstEntered = true
+                await withCheckedContinuation { continuation in
+                    releaseFirst = continuation
+                }
+            }
+
+            func recordLaterCall() { calls += 1 }
+            func release() {
+                releaseFirst?.resume()
+                releaseFirst = nil
+            }
+        }
+        let gate = ProbeGate()
+        await engine.useRouteObserverProbe { anchor in
+            if anchor == Data("a0".utf8) {
+                await gate.enterFirst()
+                return HealthSyncEngine.RouteObserverProbeResult(
+                    addedEndDates: [], newAnchorData: Data("a1".utf8))
+            }
+            await gate.recordLaterCall()
+            return HealthSyncEngine.RouteObserverProbeResult(
+                addedEndDates: [Date()], newAnchorData: Data("a2".utf8))
+        }
+
+        // Wake 1 starts an unlocked route probe and suspends inside it.
+        let wake1 = Delivery()
+        await engine.enqueueObserverUpdate(
+            types: [HealthTypeCatalog.workoutRouteObserverIdentifier], completion: wake1.completion)
+        #expect(await eventually { await gate.firstEntered })
+
+        // While Wake 1 is mid-probe, the device locks and a real route arrives.
+        await engine.useProtectedData(false)
+        let wake2 = Delivery()
+        await engine.enqueueObserverUpdate(
+            types: [HealthTypeCatalog.workoutRouteObserverIdentifier], completion: wake2.completion)
+        #expect(await eventually { wake2.count == 1 })
+        #expect(await eventually {
+            await observerWakes(engine).contains { $0.outcome == .skippedLocked }
+        })
+
+        // Wake 1 finishes with an empty earlier probe; it must NOT clear pending.
+        await gate.release()
+        #expect(await eventually { wake1.count == 1 })
+        #expect(await eventually {
+            await observerWakes(engine).filter { $0.outcome == .completed }.count == 1
+        })
+
+        let midState = await engine.store.workoutEnrichmentState(.routes)
+        #expect(midState.routeObserverAnchorData == Data("a1".utf8))
+        #expect(midState.routeObserverCheckPending == true)
+        #expect(!RecentWorkoutSchedule.isDue(midState.recent, now: Date()))
+
+        // Next unlocked wake for another type drains the pending probe from a1 -> a2.
+        await engine.useProtectedData(true)
+        let wake3 = Delivery()
+        await engine.enqueueObserverUpdate(
+            types: ["HKQuantityTypeIdentifierHeartRate"], completion: wake3.completion)
+        #expect(await eventually { wake3.count == 1 })
+        #expect(await eventually {
+            await observerWakes(engine).filter { $0.outcome == .completed }.count == 2
+        })
+
+        let finalState = await engine.store.workoutEnrichmentState(.routes)
+        #expect(RecentWorkoutSchedule.isDue(finalState.recent, now: Date()))
+        #expect(finalState.routeObserverAnchorData == Data("a2".utf8))
+        #expect(finalState.routeObserverCheckPending == nil)
+        #expect(await gate.calls == 2)
+    }
+
+    @Test func startObservingDoesNotBlockOnBackgroundDeliveryAndStopCancelsIt() async {
+        let engine = await makeEngine(window: 0, enabled: ["HKQuantityTypeIdentifierStepCount"])
+        actor Gate {
+            var started = false
+            var cancelled = false
+            func markStarted() { started = true }
+            func markCancelled() { cancelled = true }
+        }
+        let gate = Gate()
+        await engine.useBackgroundDeliveryHook { _ in
+            await gate.markStarted()
+            do { try await Task.sleep(for: .seconds(60)) } catch {
+                await gate.markCancelled()
+                throw error
+            }
+        }
+
+        await engine.startObserving()
+        #expect(await eventually { await gate.started })
+        await engine.stopObserving()
+        #expect(await eventually { await gate.cancelled })
+    }
+
+    @Test func ringsOnlyConfigUsesActivitySummaryProbeWhenLocked() async {
+        let engine = await makeEngine(window: 0, enabled: [HealthTypeCatalog.activitySummaryIdentifier])
+        await engine.useActivitySummaryAccessibilityProbe { true }
+        #expect(await engine.probeLockedHealthDataAccessibility())
+
+        await engine.useActivitySummaryAccessibilityProbe { false }
+        #expect(!(await engine.probeLockedHealthDataAccessibility()))
+
+        let empty = await makeEngine(window: 0, enabled: [])
+        #expect(!(await empty.probeLockedHealthDataAccessibility()))
+    }
 }
 
 extension HealthSyncEngine {
@@ -277,6 +481,16 @@ extension HealthSyncEngine {
     }
 
     func useProtectedData(_ available: Bool) { protectedDataOverride = available }
+    func useAggregateSyncHook(_ hook: (@Sendable (AggregateConfig) async -> Void)?) { aggregateSyncHook = hook }
+    func useRouteObserverProbe(_ probe: (@Sendable (Data?) async throws -> RouteObserverProbeResult)?) {
+        routeObserverProbe = probe
+    }
+    func useBackgroundDeliveryHook(_ hook: (@Sendable (HKSampleType) async throws -> Void)?) {
+        backgroundDeliveryHook = hook
+    }
+    func useActivitySummaryAccessibilityProbe(_ probe: (@Sendable () async -> Bool)?) {
+        activitySummaryAccessibilityProbe = probe
+    }
 
     /// The window a running engine caches from its configuration.
     func useObserverWindow(_ seconds: TimeInterval) async {

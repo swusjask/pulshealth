@@ -158,6 +158,9 @@ public struct HealthTypeDescriptor: Identifiable, Sendable, Hashable {
 public enum HealthTypeCatalog {
     /// Special identifier used for workouts (HKWorkoutType has no string identifier).
     public static let workoutIdentifier = "HKWorkoutTypeIdentifier"
+    /// Internal observer-only sentinel for HKSeriesType.workoutRoute() so late
+    /// Watch GPS routes wake the app without altering the published wire catalog.
+    static let workoutRouteObserverIdentifier = "HKWorkoutRouteTypeIdentifier"
     /// Special identifier for daily activity summaries (the activity rings).
     /// HKActivitySummaryType has no string identifier; the server keys its
     /// `activity_summaries` table on date, not this string, and uses it only

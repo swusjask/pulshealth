@@ -254,6 +254,12 @@ public struct WorkoutEnrichmentState: Codable, Sendable, Equatable {
     /// arrived. Separate from the watermarks, which it never moves. Optional,
     /// so older state files decode.
     public var recent: RecentWorkoutPass?
+    /// Persisted HKQueryAnchor for HKSeriesType.workoutRoute() observer checks.
+    /// Optional so older state files decode cleanly.
+    public var routeObserverAnchorData: Data?
+    /// Durable marker set when a route observer callback arrives (including
+    /// while locked) until an unlocked anchored route probe succeeds.
+    public var routeObserverCheckPending: Bool?
 
     public init() {
         self.computedThrough = nil
@@ -1469,6 +1475,36 @@ public actor SyncStateStore {
             s.recent = RecentWorkoutPass(
                 arrivedAt: date, checkedAt: s.recent?.checkedAt, routePoints: s.recent?.routePoints)
         }
+    }
+
+    /// Record durably that HealthKit delivered a workout-route observer update
+    /// so a locked wake never drops the signal before an unlocked probe runs.
+    public func markRouteObserverCheckPending() {
+        updateWorkoutEnrichment(.routes) { s in
+            s.routeObserverCheckPending = true
+        }
+        persistNow()
+    }
+
+    /// Persist the new HKWorkoutRoute anchor and optionally clear the pending
+    /// check flag (kept true when a newer route signal arrived mid-probe).
+    public func recordRouteObserverCheck(newAnchorData: Data?, clearPending: Bool = true) {
+        updateWorkoutEnrichment(.routes) { s in
+            s.routeObserverAnchorData = newAnchorData
+            if clearPending {
+                s.routeObserverCheckPending = nil
+            }
+        }
+        persistNow()
+    }
+
+    /// Clear the pending route probe flag when HealthKit read access is
+    /// undetermined and cannot be probed yet.
+    public func clearRouteObserverCheckPending() {
+        updateWorkoutEnrichment(.routes) { s in
+            s.routeObserverCheckPending = nil
+        }
+        persistNow()
     }
 
     /// One workout of a recent pass is fully acknowledged. Moves no watermark:

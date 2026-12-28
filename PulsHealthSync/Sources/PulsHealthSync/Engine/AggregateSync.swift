@@ -162,6 +162,22 @@ enum AggregateSchedule {
         guard from < to else { return nil }
         return (from, to)
     }
+
+    static func isBehindSettledBoundary(
+        startDate: Date,
+        computedThrough: Date?,
+        lastAttemptAt: Date?,
+        settleDelay: TimeInterval,
+        now: Date,
+        bucketing: AggregateBucketing,
+        minimumRetryInterval: TimeInterval = 3_600
+    ) -> Bool {
+        let settled = bucketing.floorBoundary(now.addingTimeInterval(-settleDelay))
+        guard settled > startDate else { return false }
+        if let computedThrough, computedThrough >= settled { return false }
+        if let lastAttemptAt, now.timeIntervalSince(lastAttemptAt) < minimumRetryInterval { return false }
+        return true
+    }
 }
 
 /// What one run of an aggregate config is for.
@@ -239,14 +255,97 @@ extension HealthSyncEngine {
             reason: .incremental, pass: .scheduled)
     }
 
+    /// Cap stale-aggregate catch-up per observer wake so daily settlements fit
+    /// cleanly inside iOS's ~25-30s observer background assertion.
+    static let maxStaleAggregatesPerWake = 16
+
+    nonisolated static func isAggregateBehindSettledBoundary(
+        _ agg: AggregateConfig,
+        state: AggregateSyncState,
+        defaultStartDate: Date,
+        lastObserverAttemptAt: Date? = nil,
+        calendar: Calendar = .current,
+        now: Date = Date(),
+        minimumRetryInterval: TimeInterval = 3_600
+    ) -> Bool {
+        let anchor = calendar.startOfDay(for: agg.startDate ?? defaultStartDate)
+        let bucketing = AggregateBucketing(
+            anchor: anchor, intervalValue: agg.intervalValue,
+            intervalUnit: agg.intervalUnit, calendar: calendar
+        )
+        let lastAttemptAt = [
+            state.lastComputedAt, state.lastErrorAt, state.lastFullRecomputeAt, lastObserverAttemptAt,
+        ].compactMap { $0 }.max()
+        return AggregateSchedule.isBehindSettledBoundary(
+            startDate: anchor,
+            computedThrough: state.computedThrough,
+            lastAttemptAt: lastAttemptAt,
+            settleDelay: agg.settleDelay,
+            now: now,
+            bucketing: bucketing,
+            minimumRetryInterval: minimumRetryInterval
+        )
+    }
+
+    /// Refresh enabled aggregates whose watermark is behind their latest
+    /// settled bucket boundary, skipping types already handled in this wake.
+    /// Defers initial multi-year backfills and 30-day full recomputes to
+    /// `syncAllEnabled` so observer wakes run only fast trailing-window updates.
+    func refreshStaleAggregatesIfDue(
+        excluding: Set<String>,
+        now: Date = Date(),
+        minimumRetryInterval: TimeInterval = 3_600
+    ) async {
+        guard !Task.isCancelled else { return }
+        guard let configurationUse = beginConfigurationUse() else { return }
+        defer { activeSyncs.remove(configurationUse) }
+        let config = await store.configuration
+        guard !config.isPaused else { return }
+        await ensureTransport()
+        guard transport != nil || aggregateSyncHook != nil else { return }
+        let calendar = Calendar.current
+        let effectiveNow = min(now, readEnd ?? .distantFuture)
+        var candidates: [(config: AggregateConfig, computedThrough: Date)] = []
+        for agg in config.aggregates where agg.enabled && !excluding.contains(agg.typeIdentifier) {
+            let state = await store.aggregateState(for: agg.id)
+            guard let computedThrough = state.computedThrough,
+                  state.fullRecomputeStartedAt == nil,
+                  let lastFull = state.lastFullRecomputeAt,
+                  effectiveNow.timeIntervalSince(lastFull) <= AggregateSchedule.fullRecomputeInterval
+            else { continue }
+            if Self.isAggregateBehindSettledBoundary(
+                agg, state: state, defaultStartDate: config.startDate,
+                lastObserverAttemptAt: staleAggregateAttemptedAt[agg.id],
+                calendar: calendar, now: effectiveNow, minimumRetryInterval: minimumRetryInterval
+            ) {
+                candidates.append((agg, computedThrough))
+            }
+        }
+        candidates.sort {
+            if $0.computedThrough != $1.computedThrough {
+                return $0.computedThrough < $1.computedThrough
+            }
+            return $0.config.id.uuidString < $1.config.id.uuidString
+        }
+        let stale = candidates.prefix(Self.maxStaleAggregatesPerWake).map(\.config)
+        for agg in stale {
+            staleAggregateAttemptedAt[agg.id] = effectiveNow
+        }
+        await fanOutAggregates(
+            stale, reason: .incremental, pass: .scheduled,
+            concurrencyCap: max(1, config.maxConcurrentTypes))
+    }
+
     /// Runs that sit side by side share uploads (`AggregateUploads`), and an
     /// ordinary run reads only a week, so incremental passes go wider than a
     /// backfill, whose every query covers years.
     private func fanOutAggregates(
-        _ configs: [AggregateConfig], reason: SyncReason, pass: AggregatePass
+        _ configs: [AggregateConfig], reason: SyncReason, pass: AggregatePass,
+        concurrencyCap: Int? = nil
     ) async {
         guard !configs.isEmpty else { return }
-        let concurrency = await store.configuration.maxConcurrentTypes * (reason == .incremental ? 4 : 1)
+        let defaultWidth = await store.configuration.maxConcurrentTypes * (reason == .incremental ? 4 : 1)
+        let concurrency = concurrencyCap.map { min($0, defaultWidth) } ?? defaultWidth
         await withTaskGroup(of: Void.self) { group in
             var iterator = configs.makeIterator()
             var inFlight = 0
@@ -311,6 +410,10 @@ extension HealthSyncEngine {
     ) async {
         let config = await store.configuration
         guard let agg = config.aggregates.first(where: { $0.id == configID }), agg.enabled else {
+            return
+        }
+        if let aggregateSyncHook {
+            await aggregateSyncHook(agg)
             return
         }
         let typeID = agg.typeIdentifier

@@ -61,6 +61,19 @@ public actor HealthSyncEngine {
     // Internal so isolated-session tests can exercise the complete GET lifetime.
     var apiClient: ServerAPIClient?
     private var observerQuery: HKObserverQuery?
+    /// Monotonic generation incremented on every `startObserving` and
+    /// `stopObserving` so overlapping calls across `await`s cannot leak queries
+    /// or continue enabling background delivery after a stop.
+    private var observerGeneration: UInt64 = 0
+    private var backgroundDeliveryTask: Task<Void, Never>?
+    /// Single-flight guard + monotonic signal epoch for the workout-route
+    /// anchored probe so overlapping or locked deliveries never race or lose
+    /// `routeObserverCheckPending`.
+    private var routeObserverCheckInFlight = false
+    private var routeObserverCheckEpoch: UInt64 = 0
+    /// Last time `refreshStaleAggregatesIfDue` attempted each aggregate config
+    /// in this process, throttling early-return configs (clamped/over-plan/etc.).
+    var staleAggregateAttemptedAt: [UUID: Date] = [:]
     /// The observer query ended with an error. HealthKit delivers nothing
     /// more to it, so the next full sync registers a new one.
     private var observerFailed = false
@@ -115,6 +128,18 @@ public actor HealthSyncEngine {
     /// Stands in for `ProtectedData.isAvailable` when set — tests only, for
     /// the same reason. Nil in the app.
     var protectedDataOverride: Bool?
+    /// Test-only seams for unit testing observer/accessibility paths without a
+    /// live HealthKit store. All nil in the app.
+    var sampleAccessibilityProbe: (@Sendable (HKSampleType) async -> Bool)?
+    var activitySummaryAccessibilityProbe: (@Sendable () async -> Bool)?
+    var aggregateSyncHook: (@Sendable (AggregateConfig) async -> Void)?
+    var routeObserverProbe: (@Sendable (Data?) async throws -> RouteObserverProbeResult)?
+    var backgroundDeliveryHook: (@Sendable (HKSampleType) async throws -> Void)?
+
+    struct RouteObserverProbeResult: Sendable {
+        let addedEndDates: [Date]
+        let newAnchorData: Data?
+    }
 
     /// HealthKit's completion handler isn't statically Sendable but is
     /// documented safe to call from any thread; box it to cross the actor hop.
@@ -302,6 +327,7 @@ public actor HealthSyncEngine {
         backfillRuns.removeAll()
         pendingResync.removeAll()
         backfillExpectedUntil = nil
+        staleAggregateAttemptedAt.removeAll()
         readableHistory.removeAll()
         readableHistoryCheckedAt = nil
         buildTransport(from: config)
@@ -323,12 +349,28 @@ public actor HealthSyncEngine {
             return true
         }
         if let lockedProbe, ContinuousClock.now - lockedProbe.at < .seconds(5) { return lockedProbe.readable }
-        let types = await store.configuration.observedTypeIdentifiers.sorted()
-            .compactMap { HealthTypeCatalog.descriptor(for: $0)?.sampleType }
-        guard let type = types.first else { return false }
-        let readable = await ProtectedData.canRead(type, in: healthStore)
+        let readable = await probeLockedHealthDataAccessibility()
         lockedProbe = (readable, .now)
         return readable
+    }
+
+    func probeLockedHealthDataAccessibility() async -> Bool {
+        let observed = await store.configuration.observedTypeIdentifiers
+        let types = observed.sorted()
+            .compactMap { HealthTypeCatalog.descriptor(for: $0)?.sampleType }
+        if let type = types.first {
+            if let sampleAccessibilityProbe {
+                return await sampleAccessibilityProbe(type)
+            }
+            return await ProtectedData.canRead(type, in: healthStore)
+        }
+        if observed.contains(HealthTypeCatalog.activitySummaryIdentifier) {
+            if let activitySummaryAccessibilityProbe {
+                return await activitySummaryAccessibilityProbe()
+            }
+            return await ProtectedData.canReadActivitySummary(in: healthStore)
+        }
+        return false
     }
 
     /// Called beside every acknowledged page.
@@ -1574,31 +1616,41 @@ public actor HealthSyncEngine {
 
     // MARK: - Real-time observation
 
-    /// Register one multi-type observer query + per-type background delivery for
-    /// every observed type (raw-sync enabled ∪ referenced by an enabled aggregate
-    /// config). One query for all types (instead of one per type) so a single
-    /// background wake batches every change since the last wake — each wake
-    /// counts against the system's delivery budget.
-    ///
-    /// Call this on every app launch (in `application(_:didFinishLaunchingWithOptions:)`
-    /// or App init) — iOS relaunches the app in the background when new data arrives
-    /// and the observer must already be registered when the update is delivered.
-    public func startObserving() async {
-        stopObserving()
-
-        let config = await store.configuration
-        guard !config.isPaused else { return }
+    nonisolated static func observedSampleTypes(for config: SyncConfiguration) -> [HKSampleType: String] {
         var typeToIdentifier: [HKSampleType: String] = [:]
         for id in config.observedTypeIdentifiers {
             if let sampleType = HealthTypeCatalog.descriptor(for: id)?.sampleType {
                 typeToIdentifier[sampleType] = id
             }
         }
-        guard !typeToIdentifier.isEmpty else { return }
-        let queryDescriptors = typeToIdentifier.keys.map {
+        if config.enabledTypes.contains(HealthTypeCatalog.workoutIdentifier), config.includeWorkoutRoutes {
+            typeToIdentifier[HKSeriesType.workoutRoute()] = HealthTypeCatalog.workoutRouteObserverIdentifier
+        }
+        return typeToIdentifier
+    }
+
+    /// Register one multi-type observer query + per-type background delivery for
+    /// every observed type (raw-sync enabled ∪ referenced by an enabled aggregate
+    /// config, plus workout routes when enabled). One query for all types
+    /// (instead of one per type) so a single background wake batches every change
+    /// since the last wake — each wake counts against the system's delivery budget.
+    ///
+    /// Call this on every app launch (in `application(_:didFinishLaunchingWithOptions:)`
+    /// or App init) — iOS relaunches the app in the background when new data arrives
+    /// and the observer must already be registered when the update is delivered.
+    /// Background-delivery IPC runs in a cancellable background task so launch
+    /// never blocks behind per-type HealthKit calls.
+    public func startObserving() async {
+        stopObserving()
+        let generation = observerGeneration
+
+        let config = await store.configuration
+        guard generation == observerGeneration, !config.isPaused else { return }
+        let typeMap = Self.observedSampleTypes(for: config)
+        guard !typeMap.isEmpty else { return }
+        let queryDescriptors = typeMap.keys.map {
             HKQueryDescriptor(sampleType: $0, predicate: nil)
         }
-        let typeMap = typeToIdentifier
 
         observerCoalesceWindow = max(0, config.observerCoalesceWindow)
 
@@ -1627,17 +1679,45 @@ public actor HealthSyncEngine {
         }
         healthStore.execute(query)
         observerQuery = query
-        await eventLog.log(.info, "Observer query registered for \(typeMap.count) types")
 
-        for (sampleType, identifier) in typeToIdentifier {
-            do {
-                // .immediate is a request, not a guarantee — HealthKit silently
-                // enforces per-type maximums (e.g. steps is at most hourly).
-                try await healthStore.enableBackgroundDelivery(for: sampleType, frequency: .immediate)
-            } catch {
-                await eventLog.log(.warn, type: identifier, "Background delivery unavailable: \(error) — foreground observation only")
+        let healthStore = self.healthStore
+        let eventLog = self.eventLog
+        let deliveryHook = self.backgroundDeliveryHook
+        backgroundDeliveryTask = Task {
+            await withTaskGroup(of: Void.self) { group in
+                var iterator = typeMap.makeIterator()
+                var inFlight = 0
+                func addNext(_ group: inout TaskGroup<Void>) {
+                    guard !Task.isCancelled,
+                          let (sampleType, identifier) = iterator.next(),
+                          group.addTaskUnlessCancelled(operation: {
+                              do {
+                                  if let deliveryHook {
+                                      try await deliveryHook(sampleType)
+                                  } else {
+                                      // .immediate is a request, not a guarantee — HealthKit silently
+                                      // enforces per-type maximums (e.g. steps is at most hourly).
+                                      try await healthStore.enableBackgroundDelivery(for: sampleType, frequency: .immediate)
+                                  }
+                              } catch {
+                                  guard !Task.isCancelled else { return }
+                                  await eventLog.log(
+                                      .warn, type: identifier,
+                                      "Background delivery unavailable: \(error) — foreground observation only")
+                              }
+                          })
+                    else { return }
+                    inFlight += 1
+                }
+                for _ in 0..<8 { addNext(&group) }
+                while inFlight > 0 {
+                    await group.next()
+                    inFlight -= 1
+                    addNext(&group)
+                }
             }
         }
+        await eventLog.log(.info, "Observer query registered for \(typeMap.count) types")
     }
 
     private func observerDidFail(_ error: any Error) async {
@@ -1705,7 +1785,7 @@ public actor HealthSyncEngine {
     /// task of its own — the iOS 26 continued-processing task — and cleared the
     /// moment a backfill claims. Until then observer wakes leave types still
     /// backfilling alone (`expectBackfill`).
-    private var backfillExpectedUntil: ContinuousClock.Instant?
+    var backfillExpectedUntil: ContinuousClock.Instant?
 
     /// Tell the engine a backfill is on its way. Registering the observer
     /// query triggers a wake two seconds later, and a continued-processing
@@ -1730,6 +1810,18 @@ public actor HealthSyncEngine {
         guard let configurationUse = beginConfigurationUse() else { return }
         defer { activeSyncs.remove(configurationUse) }
         let sorted = types.sorted()
+        let config = await store.configuration
+        let routeUpdated = types.contains(HealthTypeCatalog.workoutRouteObserverIdentifier)
+        let routesEnabled = config.enabledTypes.contains(HealthTypeCatalog.workoutIdentifier)
+            && config.includeWorkoutRoutes
+
+        // Persist the route delivery signal before the lock check so a late
+        // Watch GPS route arriving while locked is probed on the next unlocked
+        // wake instead of being acknowledged and lost.
+        if routeUpdated, routesEnabled {
+            routeObserverCheckEpoch &+= 1
+            await store.markRouteObserverCheckPending()
+        }
 
         // A locked device means HealthKit is unreadable: each type would fail
         // with errorDatabaseInaccessible and log a warning, which is where ~260
@@ -1751,9 +1843,10 @@ public actor HealthSyncEngine {
         // the date it reads under has to be on record for a later widening
         // to be noticed.
         await refreshReadableHistory()
-        let rawEnabled = await store.configuration.enabledTypes
+        let rawEnabled = config.enabledTypes
         var rawTypes = sorted.filter { rawEnabled.contains($0) }
-        if let until = backfillExpectedUntil, ContinuousClock.now < until {
+        let backfillPending = backfillExpectedUntil.map { ContinuousClock.now < $0 } ?? false
+        if backfillPending {
             // A backfill the app has started is about to claim these; leave the
             // ones still backfilling to it rather than race it for them.
             var settled: [String] = []
@@ -1775,6 +1868,12 @@ public actor HealthSyncEngine {
             // Durable before anything else can use up the wake's time: a later
             // wake then still sends these workouts' routes and streams.
             await noteWorkoutsArrived(since: workoutsBefore)
+            if routesEnabled {
+                let routeCheckPending = await store.workoutEnrichmentState(.routes).routeObserverCheckPending == true
+                if routeUpdated || routeCheckPending {
+                    await processWorkoutRouteObserverCheck(backfillPending: backfillPending)
+                }
+            }
             // Ahead of the daily totals, which can take the rest of the wake's
             // time and are recomputed on later wakes. Bounded to two days of
             // workouts, and does nothing unless one arrived recently.
@@ -1784,13 +1883,108 @@ public actor HealthSyncEngine {
             // Aggregate-only types are observed too and must not get a
             // raw-sample sync, only their aggregate recomputes.
             await syncAggregates(forTypes: types)
+            await refreshStaleAggregatesIfDue(excluding: types)
         }
         // Past the debounce: iOS may suspend the app the moment this returns.
         await store.persistNow()
         await finishWake(wake, outcome: Task.isCancelled ? .expired : .completed)
     }
 
+    private func processWorkoutRouteObserverCheck(backfillPending: Bool) async {
+        guard !Task.isCancelled, !routeObserverCheckInFlight else { return }
+        routeObserverCheckInFlight = true
+        defer { routeObserverCheckInFlight = false }
+
+        while !Task.isCancelled {
+            let epochAtStart = routeObserverCheckEpoch
+            let state = await store.workoutEnrichmentState(.routes)
+            let hadAnchor = state.routeObserverAnchorData != nil
+            do {
+                let result: RouteObserverProbeResult
+                if let routeObserverProbe {
+                    result = try await routeObserverProbe(state.routeObserverAnchorData)
+                } else {
+                    result = try await probeWorkoutRouteUpdates(since: state.routeObserverAnchorData)
+                }
+                let hasNewRoutes: Bool
+                if hadAnchor {
+                    hasNewRoutes = !result.addedEndDates.isEmpty
+                } else if backfillPending && state.computedThrough == nil {
+                    hasNewRoutes = false
+                } else {
+                    let coveredThrough = state.computedThrough ?? .distantPast
+                    hasNewRoutes = result.addedEndDates.contains { $0 > coveredThrough }
+                }
+                if hasNewRoutes {
+                    await store.noteWorkoutsArrived(.routes)
+                }
+                let clearPending = routeObserverCheckEpoch == epochAtStart
+                await store.recordRouteObserverCheck(
+                    newAnchorData: result.newAnchorData, clearPending: clearPending)
+                // If another route delivery arrived while this probe was in
+                // flight, re-probe now while unlocked; if locked or cancelled,
+                // `routeObserverCheckPending` stays true on disk.
+                guard !clearPending, !Task.isCancelled, await isHealthDataAccessible() else {
+                    return
+                }
+            } catch {
+                switch PassFailure(error) {
+                case .authorizationNotDetermined:
+                    if routeObserverCheckEpoch == epochAtStart {
+                        await store.clearRouteObserverCheckPending()
+                    }
+                    await eventLog.log(
+                        .warn, type: HealthTypeCatalog.workoutIdentifier,
+                        "Workout route observer probe: Health access not determined")
+                case .databaseLocked:
+                    noteHealthDatabaseLocked()
+                    await eventLog.log(
+                        .warn, type: HealthTypeCatalog.workoutIdentifier,
+                        "Workout route observer probe: Health database locked — will retry on next wake")
+                case .cancelled:
+                    break
+                case .failed(let error):
+                    await eventLog.log(
+                        .warn, type: HealthTypeCatalog.workoutIdentifier,
+                        "Workout route observer probe failed: \(error)")
+                }
+                return
+            }
+        }
+    }
+
+    private func probeWorkoutRouteUpdates(since anchorData: Data?) async throws -> RouteObserverProbeResult {
+        var anchor: HKQueryAnchor?
+        if let anchorData {
+            anchor = try? decodeAnchor(anchorData)
+        }
+        let pageSize = 500
+        let predicate = HKSamplePredicate<HKSample>.sample(type: HKSeriesType.workoutRoute(), predicate: nil)
+        var addedEndDates: [Date] = []
+        var latestAnchor = anchor
+        while true {
+            try Task.checkCancellation()
+            let page = try await HKAnchoredObjectQueryDescriptor(
+                predicates: [predicate], anchor: latestAnchor, limit: pageSize
+            ).result(for: healthStore)
+            for sample in page.addedSamples {
+                addedEndDates.append(sample.endDate)
+            }
+            latestAnchor = page.newAnchor
+            if page.addedSamples.count + page.deletedObjects.count < pageSize {
+                break
+            }
+        }
+        return RouteObserverProbeResult(
+            addedEndDates: addedEndDates,
+            newAnchorData: try encodeAnchor(latestAnchor)
+        )
+    }
+
     public func stopObserving() {
+        observerGeneration &+= 1
+        backgroundDeliveryTask?.cancel()
+        backgroundDeliveryTask = nil
         observerFailed = false
         observerFlushTask?.cancel()
         observerFlushTask = nil

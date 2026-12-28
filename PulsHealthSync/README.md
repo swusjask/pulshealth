@@ -294,14 +294,18 @@ the package does with it.
 first: activity rings, the recent aggregate window (below), the raw types, the
 full aggregate pass, then workout routes and streams (`WorkoutEnrichmentSync`).
 Observer wakes do not run the last two, and a short visit may end before them.
-So a wake that uploaded a workout, and every incremental full sync that still
-owes one, sends the routes and streams of recent workouts first
-(`syncRecentWorkoutEnrichmentIfDue`: two days back, up to a week where the
-phases have not got that far), after the raw types and ahead of the daily
-totals, which can take the rest of the time. It looks again on later wakes
-for six hours because the Watch can hand over a route after its workout. That
-pass moves no watermark. Every phase boundary is a safe place to be interrupted. A backfill claims its
-raw types before the first phase.
+So a wake that uploaded a workout, a wake whose anchored `HKWorkoutRoute`
+observer probe (`routeObserverAnchorData`) saw new routes, and every
+incremental full sync that still owes one sends the routes and streams of
+recent workouts first (`syncRecentWorkoutEnrichmentIfDue`: two days back, up to
+a week where the phases have not got that far), after the raw types and ahead
+of the daily totals, which can take the rest of the time. It looks again on
+later wakes for six hours because the Watch can hand over a route after its
+workout, and the route observer catches routes that arrive even later (persisting
+`routeObserverCheckPending` before the lock check so locked deliveries survive
+until the next unlocked wake). That pass moves no watermark. Every phase
+boundary is a safe place to be interrupted. A backfill claims its raw types
+before the first phase.
 
 **Recent data first.** A nil-anchor sweep returns history roughly oldest first,
 so a backfill would deliver the newest samples last. Every sweep therefore
@@ -400,7 +404,12 @@ four times `maxConcurrentTypes` series at once, since each reads only a week.
 
 Triggers are shared with raw sync: the observer covers the *union* of raw-enabled
 and aggregate types (aggregate-only types never get a raw sync), and
-`syncAllEnabled` runs the full aggregate pass after the raw pass.
+`syncAllEnabled` runs the full aggregate pass after the raw pass. At the end of
+an unlocked observer wake, `refreshStaleAggregatesIfDue` also refreshes up to
+16 already-backfilled aggregates whose `computedThrough` watermark is behind
+their latest settled bucket boundary (oldest watermark first, throttled
+hourly), so quiet types still close settled days without waiting for a
+foreground open.
 
 Ahead of the raw pass it runs `syncRecentAggregates`, a bounded recent window
 (`AggregateSchedule.priorityWindow` — 30 days, or three buckets for intervals
