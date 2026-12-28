@@ -34,7 +34,7 @@ for a local stdio client or development.
 | `get_ecgs(start_date, end_date)` | ECG recordings: classification, average heart rate, symptoms. No voltage trace. |
 | `get_medications(start_date, end_date)` | Logged medication doses, with counts per medication and status. |
 | `get_state_of_mind(start_date, end_date)` | Logged moods: valence, classification, labels, associations. |
-| `request_sync(types?, timeout_seconds?)` | *Optional* (enabled only when `PULS_INGEST_URL` and `PULS_INGEST_TOKEN` are set): wakes the user's iPhone via silent push to sync all applied Apple Health types and returns the latest quantity readings (`metrics`) with `age_seconds`. |
+| `request_sync(types?, timeout_seconds?, max_age_seconds?, force?)` | *Optional* (enabled only when `PULS_INGEST_URL` and `PULS_INGEST_TOKEN` are set): wakes the user's iPhone via silent push to trigger an immediate raw-only sync of applied Apple Health sample types (quantities, categories, sleep, workouts; activity rings and daily aggregates catch up on foreground or background processing syncs) and returns the latest quantity readings (`metrics`) with `age_seconds`. Supports `max_age_seconds` freshness short-circuit (`fresh_cached`) and `force: true` to bypass freshness and per-device cooldown. |
 
 Resources: `pulshealth://guide` (the embedded [`guide.md`](guide.md), written
 for the model: data model, units, the iPhone + Watch double-counting rule,

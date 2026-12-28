@@ -154,6 +154,14 @@ func run(logger *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+	freshnessMaxAge, err := parseNonNegativeSecondsEnv("APNS_FRESHNESS_MAX_AGE_SECONDS", os.Getenv("APNS_FRESHNESS_MAX_AGE_SECONDS"), defaultFreshnessMaxAge)
+	if err != nil {
+		return err
+	}
+	pushCooldown, err := parseNonNegativeSecondsEnv("APNS_PUSH_COOLDOWN_SECONDS", os.Getenv("APNS_PUSH_COOLDOWN_SECONDS"), defaultPushCooldown)
+	if err != nil {
+		return err
+	}
 	var apnsClient *APNSClient
 	if apnsCfg != nil {
 		apnsClient, err = NewAPNSClient(*apnsCfg, nil)
@@ -181,9 +189,15 @@ func run(logger *slog.Logger) error {
 	srv.lifetime = lifetime
 	srv.collectionKeys = collectionKeys
 	srv.pushTokens = store
+	srv.freshnessMaxAge = freshnessMaxAge
+	srv.pushCooldown = pushCooldown
 	if apnsClient != nil {
 		srv.apns = apnsClient
-		logger.Info("apns silent push enabled", "bundle_id", apnsCfg.BundleID)
+		logger.Info("apns silent push enabled",
+			"bundle_id", apnsCfg.BundleID,
+			"freshness_max_age_seconds", int(freshnessMaxAge.Seconds()),
+			"push_cooldown_seconds", int(pushCooldown.Seconds()),
+		)
 	}
 	if allowInvitations {
 		srv.inviter = store
@@ -323,11 +337,15 @@ type Server struct {
 	// inviter makes the owner's invitations (invitations.go); nil
 	// when PULS_INVITATIONS=false.
 	inviter inviter
-	// pushTokens, apns and syncBroker drive on-demand silent-push sync (push.go).
-	pushTokens pushStore
-	apns       pushSender
-	syncBroker *syncBroker
-	log        *slog.Logger
+	// pushTokens, apns, syncBroker and pushDiag drive on-demand silent-push sync (push.go).
+	pushTokens      pushStore
+	apns            pushSender
+	syncBroker      *syncBroker
+	pushDiag        *pushDiagnostics
+	freshnessMaxAge time.Duration
+	pushCooldown    time.Duration
+	now             func() time.Time
+	log             *slog.Logger
 
 	// Per-client-IP token bucket charged by failed authentications only
 	// (see ratelimit.go).
@@ -359,6 +377,10 @@ func newServer(store ingester, tokens tokenResolver, sharedToken string, allowSh
 		batchSlots:        make(chan struct{}, defaultMaxInflightBatches),
 		lifetime:          context.Background(),
 		syncBroker:        newSyncBroker(),
+		pushDiag:          newPushDiagnostics(defaultPushDiagnosticsCap),
+		freshnessMaxAge:   defaultFreshnessMaxAge,
+		pushCooldown:      defaultPushCooldown,
+		now:               time.Now,
 	}
 }
 
@@ -376,6 +398,7 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("POST /v1/push/token", s.forbidInvitedOrCollection(s.handleRegisterPushToken))
 	mux.HandleFunc("DELETE /v1/push/token", s.forbidInvitedOrCollection(s.handleDeletePushToken))
 	mux.HandleFunc("POST /v1/push/ack", s.forbidInvitedOrCollection(s.handlePushAck))
+	mux.HandleFunc("GET /v1/push/diagnostics", s.forbidInvitedOrCollection(s.handlePushDiagnostics))
 	mux.HandleFunc("POST /v1/sync/request", s.forbidInvitedOrCollection(s.handleSyncRequest))
 	mux.HandleFunc("GET /v1/capabilities", s.auth(s.handleCapabilities))
 	mux.HandleFunc("GET /healthz", s.handleHealthz)
@@ -556,7 +579,8 @@ func (s *Server) handleBatch(w http.ResponseWriter, r *http.Request) {
 	)
 	if s.syncBroker != nil && !res.DuplicateBatch {
 		if total := res.Accepted + res.AggregateSamples + res.ActivitySummaries + res.RoutePoints + res.SeriesPoints + res.Deleted; total > 0 {
-			s.syncBroker.notifyBatch(batch.Header.UserID, total)
+			isFreshRaw := batch.Header.Type != "probe" && batch.Header.Reason != "backfill" && (res.Accepted+res.Deleted) > 0
+			s.syncBroker.notifyBatch(batch.Header.UserID, total, s.nowTime(), isFreshRaw)
 		}
 	}
 

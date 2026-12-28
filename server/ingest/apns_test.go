@@ -236,8 +236,8 @@ func TestAPNSClientSendSilentSync(t *testing.T) {
 	if got := gotHeaders.Get("apns-priority"); got != "5" {
 		t.Errorf("apns-priority = %q, want 5", got)
 	}
-	if got := gotHeaders.Get("apns-expiration"); got != "1760000060" {
-		t.Errorf("apns-expiration = %q, want 1760000060", got)
+	if got := gotHeaders.Get("apns-expiration"); got != "1760000030" {
+		t.Errorf("apns-expiration = %q, want 1760000030", got)
 	}
 	if got := gotHeaders.Get("apns-collapse-id"); got != "puls-health-sync" {
 		t.Errorf("apns-collapse-id = %q, want puls-health-sync", got)

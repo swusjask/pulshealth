@@ -862,10 +862,31 @@ collection token):
 - `POST /v1/push/ack` — report the outcome (`synced`, `up_to_date`,
   `phone_locked`, `paused`, `error`) for a silent-push `request_id`.
 - `POST /v1/sync/request` — trigger a silent push to the user's active devices
-  and wait up to `timeout_seconds` (1–25) for fresh uploads or acknowledgements.
-  Returns `request_id`, `sync_status`, `waited_ms`, `batches_received`,
+  and wait up to `timeout_seconds` (1–25, default `25`) for fresh uploads or
+  acknowledgements. Optional request fields:
+  - `max_age_seconds` (integer `0..86400`; `400 Bad Request` if out of range):
+    freshness short-circuit threshold in seconds. When a recent raw batch
+    arrived within this window (or the server's default threshold when omitted)
+    and `force` is false, the receiver skips APNs and returns
+    `sync_status: "fresh_cached"` with `devices_pushed: 0`. Set `0` to disable
+    freshness short-circuit for that request.
+  - `force` (boolean): bypass both freshness short-circuit and per-device push
+    cooldown.
+  Returns `request_id`, `sync_status` (`synced`, `up_to_date`, `phone_locked`,
+  `paused`, `error`, `timeout`, `fresh_cached`, `cooldown`, `no_device_token`,
+  `apns_not_configured`, `apns_error`), `waited_ms`, `batches_received`,
   `samples_received`, `devices_pushed`, and optional APNs delivery metadata
   (`apns_status`, `apns_id`, `apns_environment`, `detail`).
+- `GET /v1/push/diagnostics` — inspect bounded, non-secret push sync
+  diagnostics scoped to the authenticated user (optional `?limit=` query
+  parameter, default 20, max 50). Unlike the epoch-ms read endpoints above,
+  `GET /v1/push/diagnostics` uses RFC3339 UTC strings for its timestamps
+  (`started_at`, `finished_at`, `received_at`, `last_ingest_at`). Returns
+  `user_id`, `apns_configured`, `default_timeout_seconds`, `cooldown_seconds`,
+  `freshness_max_age_seconds`, optional `last_ingest_at`, `active_devices`
+  (count only; never returns APNs tokens or credentials), and
+  `recent_requests` (newest first, including per-device `device_results` for
+  delivery/cooldown outcomes as well as matched and late acknowledgements).
 
 ### 9.7 `GET /healthz`
 

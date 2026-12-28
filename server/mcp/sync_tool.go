@@ -2,27 +2,33 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 const (
-	defaultSyncTimeoutSeconds = 15
+	defaultSyncTimeoutSeconds = 25
 	minSyncTimeoutSeconds     = 1
 	maxSyncTimeoutSeconds     = 25
+	maxFreshnessMaxAgeSeconds = 86400
 	maxAPILatestTypesPerCall  = 50
 )
 
-const descRequestSync = `Wake the user's iPhone via silent push to trigger an immediate sync of all applied Apple Health types (raw samples, sleep, workouts, activity rings, aggregates), ` +
-	`wait briefly for fresh batches to arrive, and return the latest quantity readings (metrics) with age_seconds. ` +
+const descRequestSync = `Wake the user's iPhone via silent push to trigger an immediate raw-only sync of all applied Apple Health sample types (quantities, categories, sleep, workouts; activity rings and daily aggregates catch up on foreground or background processing syncs), ` +
+	`wait up to timeout_seconds (1 to 25; default 25) for fresh batches to arrive, and return the latest quantity readings (metrics) with age_seconds. ` +
+	`When a recent batch arrived within max_age_seconds (or the server's freshness default) and force is false, the server skips APNs and returns fresh_cached. ` +
+	`Set force: true to bypass both freshness short-circuit and per-device push cooldown. ` +
 	`Omit types to return all available latest quantity metrics, or name 1 to 10 quantity types. ` +
 	`Call get_sleep, list_workouts, or get_activity_rings after sync to read non-quantity types. ` +
-	`If the phone is locked, paused, offline, or ingest fails, the tool still returns the last-known metrics with sync_status explaining why.`
+	`If the phone is locked, paused, offline, in cooldown, or ingest fails, the tool still returns the last-known metrics with sync_status explaining why.`
 
 type requestSyncInput struct {
 	Types          []string `json:"types,omitempty" jsonschema:"Data types by plain name or HealthKit identifier, e.g. heart rate, steps, weight. Optional; omit for all available latest metrics"`
-	TimeoutSeconds *int     `json:"timeout_seconds,omitempty" jsonschema:"Seconds to wait for the phone to finish syncing, 1 to 25; default 15"`
+	TimeoutSeconds *int     `json:"timeout_seconds,omitempty" jsonschema:"Seconds to wait for the phone to finish syncing, 1 to 25; default 25"`
+	MaxAgeSeconds  *int     `json:"max_age_seconds,omitempty" jsonschema:"Optional freshness threshold in seconds. Skip APNs and return fresh_cached if a batch arrived within this window; 0 disables freshness short-circuit; omit for server default"`
+	Force          bool     `json:"force,omitempty" jsonschema:"If true, bypass freshness short-circuit and per-device push cooldown"`
 	User           string   `json:"user,omitempty" jsonschema:"A user_id from list_users. Optional; omit for the default person"`
 }
 
@@ -98,7 +104,14 @@ func (s *service) requestSync(ctx context.Context, req *mcp.CallToolRequest, in 
 	}
 
 	timeoutSec := clampSyncTimeoutSeconds(in.TimeoutSeconds)
-	syncRes, syncErr := s.ingest.RequestSync(ctx, userID, timeoutSec)
+	if in.MaxAgeSeconds != nil && (*in.MaxAgeSeconds < 0 || *in.MaxAgeSeconds > maxFreshnessMaxAgeSeconds) {
+		return nil, nil, fmt.Errorf("max_age_seconds must be between 0 and %d", maxFreshnessMaxAgeSeconds)
+	}
+	syncRes, syncErr := s.ingest.RequestSync(ctx, userID, SyncRequest{
+		TimeoutSeconds: timeoutSec,
+		MaxAgeSeconds:  in.MaxAgeSeconds,
+		Force:          in.Force,
+	})
 
 	out := requestSyncOutput{
 		UserID:  userID,

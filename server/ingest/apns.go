@@ -29,6 +29,7 @@ const (
 	apnsSandboxBaseURL = "https://api.sandbox.push.apple.com"
 	apnsTokenTTL       = 45 * time.Minute
 	apnsRequestTimeout = 10 * time.Second
+	apnsPushExpiration = 30 * time.Second
 	apnsCollapseID     = "puls-health-sync"
 )
 
@@ -288,7 +289,7 @@ func (c *APNSClient) SendSilentSync(ctx context.Context, token, environment, bun
 	req.Header.Set("apns-topic", topic)
 	req.Header.Set("apns-push-type", "background")
 	req.Header.Set("apns-priority", "5")
-	req.Header.Set("apns-expiration", strconv.FormatInt(c.now().Add(60*time.Second).Unix(), 10))
+	req.Header.Set("apns-expiration", strconv.FormatInt(c.now().Add(apnsPushExpiration).Unix(), 10))
 	req.Header.Set("apns-collapse-id", apnsCollapseID)
 	req.Header.Set("content-type", "application/json")
 

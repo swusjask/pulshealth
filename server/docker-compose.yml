@@ -178,6 +178,8 @@ services:
       APNS_KEY_ID: ${APNS_KEY_ID:-}
       APNS_TEAM_ID: ${APNS_TEAM_ID:-}
       APNS_BUNDLE_ID: ${APNS_BUNDLE_ID:-${APNS_TOPIC:-}}
+      APNS_FRESHNESS_MAX_AGE_SECONDS: ${APNS_FRESHNESS_MAX_AGE_SECONDS:-}
+      APNS_PUSH_COOLDOWN_SECONDS: ${APNS_PUSH_COOLDOWN_SECONDS:-}
     ports:
       # Loopback by default. Put a TLS-terminating proxy in front of it
       # (reverse proxy, Tailscale Serve/Funnel, VPN) — the phone must reach

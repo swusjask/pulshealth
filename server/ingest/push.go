@@ -7,17 +7,27 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"regexp"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 )
 
 const (
-	defaultSyncTimeoutSeconds = 15
+	defaultSyncTimeoutSeconds = 25
 	minSyncTimeoutSeconds     = 1
 	maxSyncTimeoutSeconds     = 25
+	maxFreshnessMaxAgeSeconds = 86400
+	defaultFreshnessMaxAge    = 180 * time.Second
+	defaultPushCooldown       = 180 * time.Second
+	defaultPushDiagnosticsCap = 100
+	defaultDiagnosticsLimit   = 20
+	maxDiagnosticsLimit       = 50
+	maxAcksPerDiagnostic      = 20
 	apnsSendTimeout           = 8 * time.Second
 	maxPushBodyBytes          = 16 << 10
 	featurePushSync           = "pushSync"
@@ -26,7 +36,21 @@ const (
 var (
 	hexPushTokenPattern   = regexp.MustCompile(`^[0-9a-fA-F]{32,256}$`)
 	apnsDevicePathPattern = regexp.MustCompile(`/3/device/[0-9a-fA-F]+`)
+	bearerTokenPattern    = regexp.MustCompile(`(?i)\bbearer\s+\S+`)
+	longHexTokenPattern   = regexp.MustCompile(`\b[0-9a-fA-F]{64,256}\b`)
 )
+
+func parseNonNegativeSecondsEnv(name, raw string, def time.Duration) (time.Duration, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return def, nil
+	}
+	n, err := strconv.Atoi(trimmed)
+	if err != nil || n < 0 {
+		return 0, fmt.Errorf("%s must be a non-negative integer (seconds)", name)
+	}
+	return time.Duration(n) * time.Second, nil
+}
 
 type pushToken struct {
 	UserID        string
@@ -35,6 +59,7 @@ type pushToken struct {
 	Environment   string
 	BundleID      string
 	DeviceTokenID *int64
+	LastPushAt    *time.Time
 }
 
 type pushStore interface {
@@ -42,6 +67,7 @@ type pushStore interface {
 	DeletePushToken(ctx context.Context, userID, deviceID string) error
 	ActivePushTokens(ctx context.Context, userID string) ([]pushToken, error)
 	RecordPushAttempt(ctx context.Context, userID, deviceID, apnsToken, status string, invalidate bool) error
+	LastIngestAt(ctx context.Context, userID string) (time.Time, error)
 }
 
 type pushSender interface {
@@ -52,8 +78,8 @@ func (s *Server) mayPushSync(p principal) bool {
 	return s.apns != nil && !p.invited && !p.collection
 }
 
-// sanitizePushText strips APNs device tokens and /3/device/<token> paths so
-// raw push tokens never appear in database diagnostics or HTTP responses.
+// sanitizePushText strips APNs device tokens, /3/device/<token> paths, and
+// bearer credentials so secrets never appear in diagnostics or HTTP responses.
 func sanitizePushText(text string, tokens ...string) string {
 	for _, tok := range tokens {
 		if tok == "" {
@@ -63,7 +89,56 @@ func sanitizePushText(text string, tokens ...string) string {
 		text = strings.ReplaceAll(text, strings.ToLower(tok), "[redacted]")
 		text = strings.ReplaceAll(text, strings.ToUpper(tok), "[redacted]")
 	}
-	return apnsDevicePathPattern.ReplaceAllString(text, "/3/device/[redacted]")
+	text = apnsDevicePathPattern.ReplaceAllString(text, "/3/device/[redacted]")
+	text = bearerTokenPattern.ReplaceAllString(text, "bearer [redacted]")
+	return longHexTokenPattern.ReplaceAllString(text, "[redacted]")
+}
+
+func (s *Server) nowTime() time.Time {
+	if s.now != nil {
+		return s.now()
+	}
+	return time.Now()
+}
+
+func (s *Server) effectiveFreshnessMaxAge(override *int) time.Duration {
+	if override != nil {
+		if *override <= 0 {
+			return 0
+		}
+		return time.Duration(*override) * time.Second
+	}
+	if s.freshnessMaxAge <= 0 {
+		return 0
+	}
+	return s.freshnessMaxAge
+}
+
+func (s *Server) lastIngestAt(ctx context.Context, userID string) time.Time {
+	var best time.Time
+	if s.syncBroker != nil {
+		best = s.syncBroker.lastIngestAt(userID)
+	}
+	if s.pushTokens != nil {
+		dbTime, err := s.pushTokens.LastIngestAt(ctx, userID)
+		if err != nil {
+			s.log.Warn("last ingest lookup failed; falling back to in-memory", "user_id", userID, "err", err.Error())
+		} else if dbTime.After(best) {
+			best = dbTime
+		}
+	}
+	return best
+}
+
+func (s *Server) effectiveLastPushAt(userID string, tok pushToken) time.Time {
+	var best time.Time
+	if s.syncBroker != nil {
+		best = s.syncBroker.lastPushSentAt(userID, tok.DeviceID, tok.APNSToken)
+	}
+	if tok.LastPushAt != nil && tok.LastPushAt.After(best) {
+		best = *tok.LastPushAt
+	}
+	return best
 }
 
 // forbidInvitedOrCollection rejects invited and collection tokens on push-sync
@@ -137,6 +212,9 @@ func (s *Server) handleRegisterPushToken(w http.ResponseWriter, r *http.Request)
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to store push token"})
 		return
 	}
+	if s.syncBroker != nil {
+		s.syncBroker.clearPushSentIfTokenChanged(userID, req.DeviceID, req.Token)
+	}
 	s.log.Info("push token registered",
 		"user_id", userID,
 		"device_id", req.DeviceID,
@@ -174,6 +252,9 @@ func (s *Server) handleDeletePushToken(w http.ResponseWriter, r *http.Request) {
 		s.log.Error("delete push token failed", "user_id", userID, "device_id", deviceID, "err", err.Error())
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to delete push token"})
 		return
+	}
+	if s.syncBroker != nil {
+		s.syncBroker.clearPushSent(userID, deviceID)
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
@@ -226,31 +307,46 @@ func (s *Server) handlePushAck(w http.ResponseWriter, r *http.Request) {
 	req.RequestID = strings.TrimSpace(req.RequestID)
 	req.DeviceID = strings.TrimSpace(req.DeviceID)
 	req.Status = strings.TrimSpace(req.Status)
-	if req.RequestID == "" {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "request_id is required"})
+	if req.RequestID == "" || len(req.RequestID) > 256 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "request_id is required (max 256 chars)"})
+		return
+	}
+	if len(req.DeviceID) > 256 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "device_id exceeds 256 chars"})
 		return
 	}
 	if !validAckStatus(req.Status) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid status"})
 		return
 	}
+	diagAck := req
+	diagAck.RequestID = sanitizePushText(req.RequestID)
+	diagAck.DeviceID = sanitizePushText(req.DeviceID)
+	diagAck.Detail = sanitizePushText(req.Detail)
 	s.log.Info("push ack received",
-		"request_id", req.RequestID,
+		"request_id", diagAck.RequestID,
 		"user_id", userID,
-		"device_id", req.DeviceID,
+		"device_id", diagAck.DeviceID,
 		"status", req.Status,
 		"batches_sent", req.BatchesSent,
 		"samples_sent", req.SamplesSent,
-		"detail", sanitizePushText(req.Detail),
+		"detail", diagAck.Detail,
 	)
+	now := s.nowTime()
+	matched := false
 	if s.syncBroker != nil {
-		s.syncBroker.notifyAck(userID, req)
+		matched = s.syncBroker.notifyAck(userID, req)
+	}
+	if s.pushDiag != nil {
+		s.pushDiag.recordAck(userID, diagAck, now, !matched)
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
 type syncRequestBody struct {
 	TimeoutSeconds *int `json:"timeout_seconds"`
+	MaxAgeSeconds  *int `json:"max_age_seconds,omitempty"`
+	Force          bool `json:"force,omitempty"`
 }
 
 type syncResponse struct {
@@ -290,33 +386,59 @@ func (s *Server) handleSyncRequest(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
+	if body.MaxAgeSeconds != nil && (*body.MaxAgeSeconds < 0 || *body.MaxAgeSeconds > maxFreshnessMaxAgeSeconds) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": fmt.Sprintf("max_age_seconds must be between 0 and %d", maxFreshnessMaxAgeSeconds)})
+		return
+	}
 	timeout := clampSyncTimeout(body.TimeoutSeconds)
-	start := time.Now()
+	monoStart := time.Now()
+	wallStart := s.nowTime()
 
 	if s.apns == nil {
-		writeJSON(w, http.StatusOK, syncResponse{
+		res := syncResponse{
 			RequestID:  newRandomUUID(),
 			SyncStatus: "apns_not_configured",
-			WaitedMS:   time.Since(start).Milliseconds(),
+			WaitedMS:   time.Since(monoStart).Milliseconds(),
 			Detail:     "APNs credentials are not configured on the ingest server",
-		})
+		}
+		if s.pushDiag != nil {
+			s.pushDiag.recordCompleted(userID, wallStart, s.nowTime(), res, "apns_not_configured")
+		}
+		writeJSON(w, http.StatusOK, res)
 		return
 	}
 	if s.pushTokens == nil {
-		writeJSON(w, http.StatusOK, syncResponse{
+		res := syncResponse{
 			RequestID:  newRandomUUID(),
 			SyncStatus: "no_device_token",
-			WaitedMS:   time.Since(start).Milliseconds(),
+			WaitedMS:   time.Since(monoStart).Milliseconds(),
 			Detail:     "push token store unavailable",
-		})
+		}
+		if s.pushDiag != nil {
+			s.pushDiag.recordCompleted(userID, wallStart, s.nowTime(), res, "no_device_token")
+		}
+		writeJSON(w, http.StatusOK, res)
 		return
 	}
 
-	job, leader := s.syncBroker.acquire(userID)
-	if leader {
-		go s.runSyncJob(userID, job)
+	var res syncResponse
+	for attempt := 0; attempt < 2; attempt++ {
+		job, leader := s.syncBroker.acquire(userID, monoStart)
+		if leader {
+			if s.pushDiag != nil {
+				s.pushDiag.recordStart(userID, job.requestID, wallStart)
+			}
+			go s.runSyncJob(userID, job, s.effectiveFreshnessMaxAge(body.MaxAgeSeconds), body.Force)
+		}
+		res = job.wait(r.Context(), monoStart, timeout)
+		if !body.Force || leader || (res.SyncStatus != "fresh_cached" && res.SyncStatus != "cooldown") {
+			break
+		}
+		if r.Context().Err() != nil || time.Since(monoStart) >= timeout {
+			break
+		}
+		wallStart = s.nowTime()
 	}
-	res := job.wait(r.Context(), start, timeout)
 	s.log.Info("sync request completed",
 		"request_id", res.RequestID,
 		"user_id", userID,
@@ -334,7 +456,7 @@ func (s *Server) handleSyncRequest(w http.ResponseWriter, r *http.Request) {
 
 // runSyncJob owns the push fan-out and server-side wait lifecycle for one
 // coalesced sync job, decoupled from any single caller's HTTP request context.
-func (s *Server) runSyncJob(userID string, job *syncJob) {
+func (s *Server) runSyncJob(userID string, job *syncJob, maxAge time.Duration, force bool) {
 	parentCtx := s.lifetime
 	if parentCtx == nil {
 		parentCtx = context.Background()
@@ -342,25 +464,106 @@ func (s *Server) runSyncJob(userID string, job *syncJob) {
 	jobCtx, cancelJob := context.WithTimeout(parentCtx, maxSyncTimeoutSeconds*time.Second)
 	defer cancelJob()
 
+	finishJob := func(res syncResponse, skipReason string, deviceResults []pushDeviceResult) {
+		if len(deviceResults) > 1 {
+			slices.SortFunc(deviceResults, func(a, b pushDeviceResult) int {
+				return strings.Compare(a.DeviceID, b.DeviceID)
+			})
+		}
+		if s.pushDiag != nil {
+			s.pushDiag.recordFinish(userID, job.requestID, s.nowTime(), res, skipReason, deviceResults)
+		}
+		s.syncBroker.finish(userID, job, res)
+	}
+
+	if !force && maxAge > 0 {
+		lastIngest := s.lastIngestAt(jobCtx, userID)
+		now := s.nowTime()
+		if !lastIngest.IsZero() && now.Sub(lastIngest) < maxAge {
+			ageSec := max(int64(now.Sub(lastIngest).Seconds()), 0)
+			thresholdSec := int64(maxAge.Seconds())
+			detail := fmt.Sprintf("recent batch ingested %ds ago (within max_age_seconds=%ds); APNs push skipped", ageSec, thresholdSec)
+			s.log.Info("sync request skipped: fresh cached",
+				"request_id", job.requestID,
+				"user_id", userID,
+				"age_seconds", ageSec,
+				"max_age_seconds", thresholdSec,
+			)
+			finishJob(syncResponse{
+				RequestID:     job.requestID,
+				SyncStatus:    "fresh_cached",
+				WaitedMS:      time.Since(job.startedAt).Milliseconds(),
+				DevicesPushed: 0,
+				Detail:        detail,
+			}, "fresh_cached", nil)
+			return
+		}
+	}
+
 	tokens, err := s.pushTokens.ActivePushTokens(jobCtx, userID)
 	if err != nil {
 		s.log.Error("active push tokens lookup failed", "user_id", userID, "err", err.Error())
-		s.syncBroker.finish(userID, job, syncResponse{
+		finishJob(syncResponse{
 			RequestID:  job.requestID,
 			SyncStatus: "apns_error",
 			WaitedMS:   time.Since(job.startedAt).Milliseconds(),
 			Detail:     "failed to load push tokens",
-		})
+		}, "", nil)
 		return
 	}
 	if len(tokens) == 0 {
-		s.syncBroker.finish(userID, job, syncResponse{
+		finishJob(syncResponse{
 			RequestID:  job.requestID,
 			SyncStatus: "no_device_token",
 			WaitedMS:   time.Since(job.startedAt).Milliseconds(),
 			Detail:     "no active push token registered for this user",
-		})
+		}, "no_device_token", nil)
 		return
+	}
+
+	eligible := tokens
+	var deviceResults []pushDeviceResult
+	if !force && s.pushCooldown > 0 {
+		now := s.nowTime()
+		eligible = make([]pushToken, 0, len(tokens))
+		var minRetryIn time.Duration
+		for _, tok := range tokens {
+			lastPush := s.effectiveLastPushAt(userID, tok)
+			if !lastPush.IsZero() {
+				if elapsed := now.Sub(lastPush); elapsed < s.pushCooldown {
+					retryIn := s.pushCooldown - elapsed
+					if minRetryIn == 0 || retryIn < minRetryIn {
+						minRetryIn = retryIn
+					}
+					deviceResults = append(deviceResults, pushDeviceResult{
+						DeviceID:        sanitizePushText(tok.DeviceID),
+						Environment:     tok.Environment,
+						SkippedCooldown: true,
+					})
+					continue
+				}
+			}
+			eligible = append(eligible, tok)
+		}
+		if len(eligible) == 0 {
+			retrySec := max(int64(math.Ceil(minRetryIn.Seconds())), 1)
+			detail := fmt.Sprintf("all %d active device(s) in push cooldown; retry in %ds", len(tokens), retrySec)
+			s.log.Info("sync request skipped: cooldown",
+				"request_id", job.requestID,
+				"user_id", userID,
+				"active_devices", len(tokens),
+				"retry_in_seconds", retrySec,
+				"cooldown_seconds", int64(s.pushCooldown.Seconds()),
+			)
+			finishJob(syncResponse{
+				RequestID:     job.requestID,
+				SyncStatus:    "cooldown",
+				WaitedMS:      time.Since(job.startedAt).Milliseconds(),
+				DevicesPushed: 0,
+				Detail:        detail,
+			}, "cooldown", deviceResults)
+			return
+		}
 	}
 
 	sendCtx, cancelSend := context.WithTimeout(jobCtx, apnsSendTimeout)
@@ -373,7 +576,7 @@ func (s *Server) runSyncJob(userID string, job *syncJob) {
 		apnsEnvironment string
 		lastErr         string
 	)
-	for _, tok := range tokens {
+	for _, tok := range eligible {
 		wg.Add(1)
 		go func(tok pushToken) {
 			defer wg.Done()
@@ -389,6 +592,7 @@ func (s *Server) runSyncJob(userID string, job *syncJob) {
 				statusStr = "error:" + errDetail
 			case pushRes.StatusCode == http.StatusOK:
 				statusStr = "200"
+				s.syncBroker.recordPushSent(userID, tok.DeviceID, tok.APNSToken, s.nowTime())
 			default:
 				statusStr = fmt.Sprintf("%d:%s", pushRes.StatusCode, sanitizePushText(pushRes.Reason, tok.APNSToken))
 				invalidate = pushRes.InvalidToken
@@ -410,6 +614,13 @@ func (s *Server) runSyncJob(userID string, job *syncJob) {
 				s.log.Warn("record push attempt failed", "user_id", userID, "device_id", tok.DeviceID, "err", recErr.Error())
 			}
 			resMu.Lock()
+			deviceResults = append(deviceResults, pushDeviceResult{
+				DeviceID:    sanitizePushText(tok.DeviceID),
+				StatusCode:  pushRes.StatusCode,
+				APNSID:      pushRes.APNSID,
+				Environment: tok.Environment,
+				Err:         sanitizePushText(errDetail, tok.APNSToken),
+			})
 			if err == nil && pushRes.StatusCode == http.StatusOK {
 				devicesPushed++
 				if apnsStatus != http.StatusOK {
@@ -434,7 +645,7 @@ func (s *Server) runSyncJob(userID string, job *syncJob) {
 	cancelSend()
 
 	if devicesPushed == 0 {
-		s.syncBroker.finish(userID, job, syncResponse{
+		finishJob(syncResponse{
 			RequestID:       job.requestID,
 			SyncStatus:      "apns_error",
 			WaitedMS:        time.Since(job.startedAt).Milliseconds(),
@@ -442,7 +653,7 @@ func (s *Server) runSyncJob(userID string, job *syncJob) {
 			APNSID:          apnsID,
 			APNSEnvironment: apnsEnvironment,
 			Detail:          sanitizePushText(lastErr),
-		})
+		}, "", deviceResults)
 		return
 	}
 
@@ -455,18 +666,33 @@ func (s *Server) runSyncJob(userID string, job *syncJob) {
 	case <-jobCtx.Done():
 		final = job.buildTimeoutResponse(job.startedAt)
 	}
-	s.syncBroker.finish(userID, job, final)
+	finishJob(final, "", deviceResults)
+}
+
+type lastPushEntry struct {
+	token string
+	at    time.Time
 }
 
 // syncBroker coordinates in-flight on-demand sync jobs per user_id so
 // concurrent callers coalesce onto one APNs push instead of spamming the device.
 type syncBroker struct {
-	mu     sync.Mutex
-	active map[string]*syncJob
+	mu           sync.Mutex
+	active       map[string]*syncJob
+	lastIngest   map[string]time.Time
+	lastPushSent map[string]lastPushEntry
 }
 
 func newSyncBroker() *syncBroker {
-	return &syncBroker{active: make(map[string]*syncJob)}
+	return &syncBroker{
+		active:       make(map[string]*syncJob),
+		lastIngest:   make(map[string]time.Time),
+		lastPushSent: make(map[string]lastPushEntry),
+	}
+}
+
+func pushDeviceKey(userID, deviceID string) string {
+	return userID + "|" + deviceID
 }
 
 type syncJob struct {
@@ -489,7 +715,7 @@ type syncJob struct {
 	result          syncResponse
 }
 
-func (b *syncBroker) acquire(userID string) (*syncJob, bool) {
+func (b *syncBroker) acquire(userID string, startedAt time.Time) (*syncJob, bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if existing, ok := b.active[userID]; ok {
@@ -497,7 +723,7 @@ func (b *syncBroker) acquire(userID string) (*syncJob, bool) {
 	}
 	j := &syncJob{
 		requestID: newRandomUUID(),
-		startedAt: time.Now(),
+		startedAt: startedAt,
 		resolved:  make(chan struct{}),
 		done:      make(chan struct{}),
 		acks:      make(map[string]pushAckRequest),
@@ -519,8 +745,11 @@ func (b *syncBroker) finish(userID string, j *syncJob, res syncResponse) {
 	j.doneOnce.Do(func() { close(j.done) })
 }
 
-func (b *syncBroker) notifyBatch(userID string, samples int64) {
+func (b *syncBroker) notifyBatch(userID string, samples int64, at time.Time, isFreshRaw bool) {
 	b.mu.Lock()
+	if isFreshRaw && at.After(b.lastIngest[userID]) {
+		b.lastIngest[userID] = at.UTC()
+	}
 	j := b.active[userID]
 	b.mu.Unlock()
 	if j == nil {
@@ -532,15 +761,56 @@ func (b *syncBroker) notifyBatch(userID string, samples int64) {
 	j.mu.Unlock()
 }
 
-func (b *syncBroker) notifyAck(userID string, ack pushAckRequest) {
+func (b *syncBroker) lastIngestAt(userID string) time.Time {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.lastIngest[userID]
+}
+
+func (b *syncBroker) recordPushSent(userID, deviceID, apnsToken string, at time.Time) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	k := pushDeviceKey(userID, deviceID)
+	prev := b.lastPushSent[k]
+	if prev.token != apnsToken || at.After(prev.at) {
+		b.lastPushSent[k] = lastPushEntry{token: apnsToken, at: at.UTC()}
+	}
+}
+
+func (b *syncBroker) lastPushSentAt(userID, deviceID, apnsToken string) time.Time {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	entry, ok := b.lastPushSent[pushDeviceKey(userID, deviceID)]
+	if !ok || entry.token != apnsToken {
+		return time.Time{}
+	}
+	return entry.at
+}
+
+func (b *syncBroker) clearPushSentIfTokenChanged(userID, deviceID, newToken string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	k := pushDeviceKey(userID, deviceID)
+	if entry, ok := b.lastPushSent[k]; ok && entry.token != newToken {
+		delete(b.lastPushSent, k)
+	}
+}
+
+func (b *syncBroker) clearPushSent(userID, deviceID string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	delete(b.lastPushSent, pushDeviceKey(userID, deviceID))
+}
+
+func (b *syncBroker) notifyAck(userID string, ack pushAckRequest) bool {
 	b.mu.Lock()
 	j := b.active[userID]
 	b.mu.Unlock()
 	if j == nil {
-		return
+		return false
 	}
 	if !strings.EqualFold(j.requestID, ack.RequestID) {
-		return
+		return false
 	}
 	j.mu.Lock()
 	j.acks[ack.DeviceID] = ack
@@ -550,6 +820,7 @@ func (b *syncBroker) notifyAck(userID string, ack pushAckRequest) {
 		j.markResolvedLocked()
 	}
 	j.mu.Unlock()
+	return true
 }
 
 func (j *syncJob) setPushDelivery(n, apnsStatus int, apnsID, apnsEnvironment string) {
@@ -701,6 +972,360 @@ func newRandomUUID() string {
 	return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
 }
 
+// ---- Push Diagnostics (GET /v1/push/diagnostics) ----
+
+type pushAckDiagnostic struct {
+	DeviceID    string `json:"device_id,omitempty"`
+	Status      string `json:"status"`
+	ReceivedAt  string `json:"received_at"`
+	LatencyMS   int64  `json:"latency_ms,omitempty"`
+	Late        bool   `json:"late"`
+	BatchesSent int64  `json:"batches_sent"`
+	SamplesSent int64  `json:"samples_sent"`
+	Detail      string `json:"detail,omitempty"`
+}
+
+type pushDeviceResult struct {
+	DeviceID        string `json:"device_id"`
+	StatusCode      int    `json:"status_code,omitempty"`
+	APNSID          string `json:"apns_id,omitempty"`
+	Environment     string `json:"environment,omitempty"`
+	SkippedCooldown bool   `json:"skipped_cooldown,omitempty"`
+	Err             string `json:"err,omitempty"`
+}
+
+type pushDiagnosticRecord struct {
+	userID        string
+	startedAtTime time.Time
+	seq           uint64
+	finished      bool
+
+	RequestID       string              `json:"request_id"`
+	StartedAt       string              `json:"started_at"`
+	FinishedAt      string              `json:"finished_at,omitempty"`
+	SyncStatus      string              `json:"sync_status"`
+	SkipReason      string              `json:"skip_reason,omitempty"`
+	DevicesPushed   int                 `json:"devices_pushed"`
+	APNSStatus      int                 `json:"apns_status,omitempty"`
+	APNSID          string              `json:"apns_id,omitempty"`
+	APNSEnvironment string              `json:"apns_environment,omitempty"`
+	BatchesReceived int64               `json:"batches_received"`
+	SamplesReceived int64               `json:"samples_received"`
+	WaitedMS        int64               `json:"waited_ms"`
+	Detail          string              `json:"detail,omitempty"`
+	DeviceResults   []pushDeviceResult  `json:"device_results,omitempty"`
+	Acks            []pushAckDiagnostic `json:"acks"`
+}
+
+type pushDiagnosticsResponse struct {
+	UserID                 string                 `json:"user_id"`
+	APNSConfigured         bool                   `json:"apns_configured"`
+	DefaultTimeoutSeconds  int                    `json:"default_timeout_seconds"`
+	CooldownSeconds        int                    `json:"cooldown_seconds"`
+	FreshnessMaxAgeSeconds int                    `json:"freshness_max_age_seconds"`
+	LastIngestAt           string                 `json:"last_ingest_at,omitempty"`
+	ActiveDevices          int                    `json:"active_devices"`
+	RecentRequests         []pushDiagnosticRecord `json:"recent_requests"`
+}
+
+type diagReqKey struct {
+	userID string
+	reqID  string
+}
+
+type diagRing struct {
+	entries []*pushDiagnosticRecord
+	next    int
+	count   int
+}
+
+func newDiagRing(capacity int) diagRing {
+	return diagRing{entries: make([]*pushDiagnosticRecord, capacity)}
+}
+
+func (r *diagRing) push(rec *pushDiagnosticRecord) *pushDiagnosticRecord {
+	evicted := r.entries[r.next]
+	r.entries[r.next] = rec
+	r.next = (r.next + 1) % len(r.entries)
+	if r.count < len(r.entries) {
+		r.count++
+	}
+	return evicted
+}
+
+type pushDiagnostics struct {
+	mu       sync.Mutex
+	pushes   diagRing
+	skips    diagRing
+	inFlight map[diagReqKey]*pushDiagnosticRecord
+	byReqID  map[diagReqKey]*pushDiagnosticRecord
+	nextSeq  uint64
+}
+
+func newPushDiagnostics(capacity int) *pushDiagnostics {
+	if capacity < 1 {
+		capacity = defaultPushDiagnosticsCap
+	}
+	return &pushDiagnostics{
+		pushes:   newDiagRing(capacity),
+		skips:    newDiagRing(capacity),
+		inFlight: make(map[diagReqKey]*pushDiagnosticRecord),
+		byReqID:  make(map[diagReqKey]*pushDiagnosticRecord, capacity*2),
+	}
+}
+
+func isSkipDiagReason(skipReason string) bool {
+	return skipReason == "fresh_cached" || skipReason == "cooldown"
+}
+
+func makeDiagReqKey(userID, requestID string) diagReqKey {
+	return diagReqKey{userID: userID, reqID: strings.ToLower(requestID)}
+}
+
+func (d *pushDiagnostics) pushToRingLocked(ring *diagRing, rec *pushDiagnosticRecord) {
+	if evicted := ring.push(rec); evicted != nil {
+		evKey := makeDiagReqKey(evicted.userID, evicted.RequestID)
+		if d.byReqID[evKey] == evicted {
+			delete(d.byReqID, evKey)
+		}
+	}
+	d.byReqID[makeDiagReqKey(rec.userID, rec.RequestID)] = rec
+}
+
+func (d *pushDiagnostics) recordStart(userID, requestID string, wallStartedAt time.Time) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.nextSeq++
+	rec := &pushDiagnosticRecord{
+		userID:        userID,
+		startedAtTime: wallStartedAt.UTC(),
+		seq:           d.nextSeq,
+		RequestID:     requestID,
+		StartedAt:     wallStartedAt.UTC().Format(time.RFC3339),
+		SyncStatus:    "in_flight",
+		Acks:          []pushAckDiagnostic{},
+	}
+	key := makeDiagReqKey(userID, requestID)
+	d.inFlight[key] = rec
+	d.byReqID[key] = rec
+}
+
+func (d *pushDiagnostics) recordFinish(userID, requestID string, wallFinishedAt time.Time, res syncResponse, skipReason string, deviceResults []pushDeviceResult) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	key := makeDiagReqKey(userID, requestID)
+	rec, ok := d.byReqID[key]
+	if !ok {
+		return
+	}
+	rec.finished = true
+	rec.FinishedAt = wallFinishedAt.UTC().Format(time.RFC3339)
+	rec.SyncStatus = res.SyncStatus
+	rec.SkipReason = skipReason
+	rec.DevicesPushed = res.DevicesPushed
+	rec.APNSStatus = res.APNSStatus
+	rec.APNSID = res.APNSID
+	rec.APNSEnvironment = res.APNSEnvironment
+	rec.BatchesReceived = res.BatchesReceived
+	rec.SamplesReceived = res.SamplesReceived
+	rec.WaitedMS = res.WaitedMS
+	rec.Detail = sanitizePushText(res.Detail)
+	if len(deviceResults) > 0 {
+		rec.DeviceResults = slices.Clone(deviceResults)
+	}
+	if _, wasInFlight := d.inFlight[key]; wasInFlight {
+		delete(d.inFlight, key)
+		if isSkipDiagReason(skipReason) {
+			d.pushToRingLocked(&d.skips, rec)
+		} else {
+			d.pushToRingLocked(&d.pushes, rec)
+		}
+	}
+}
+
+func (d *pushDiagnostics) recordCompleted(userID string, wallStartedAt, wallFinishedAt time.Time, res syncResponse, skipReason string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.nextSeq++
+	rec := &pushDiagnosticRecord{
+		userID:          userID,
+		startedAtTime:   wallStartedAt.UTC(),
+		seq:             d.nextSeq,
+		finished:        true,
+		RequestID:       res.RequestID,
+		StartedAt:       wallStartedAt.UTC().Format(time.RFC3339),
+		FinishedAt:      wallFinishedAt.UTC().Format(time.RFC3339),
+		SyncStatus:      res.SyncStatus,
+		SkipReason:      skipReason,
+		DevicesPushed:   res.DevicesPushed,
+		APNSStatus:      res.APNSStatus,
+		APNSID:          res.APNSID,
+		APNSEnvironment: res.APNSEnvironment,
+		BatchesReceived: res.BatchesReceived,
+		SamplesReceived: res.SamplesReceived,
+		WaitedMS:        res.WaitedMS,
+		Detail:          sanitizePushText(res.Detail),
+		Acks:            []pushAckDiagnostic{},
+	}
+	if isSkipDiagReason(skipReason) {
+		d.pushToRingLocked(&d.skips, rec)
+	} else {
+		d.pushToRingLocked(&d.pushes, rec)
+	}
+}
+
+func (d *pushDiagnostics) recordAck(userID string, ack pushAckRequest, wallReceivedAt time.Time, late bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	received := wallReceivedAt.UTC()
+	key := makeDiagReqKey(userID, ack.RequestID)
+	if rec, ok := d.byReqID[key]; ok {
+		latencyMS := max(received.Sub(rec.startedAtTime).Milliseconds(), 0)
+		if len(rec.Acks) < maxAcksPerDiagnostic {
+			rec.Acks = append(rec.Acks, pushAckDiagnostic{
+				DeviceID:    sanitizePushText(ack.DeviceID),
+				Status:      ack.Status,
+				ReceivedAt:  received.Format(time.RFC3339),
+				LatencyMS:   latencyMS,
+				Late:        late,
+				BatchesSent: ack.BatchesSent,
+				SamplesSent: ack.SamplesSent,
+				Detail:      sanitizePushText(ack.Detail),
+			})
+		}
+		return
+	}
+	// Standalone late-ack record when the original request is not in the buffer.
+	d.nextSeq++
+	d.pushToRingLocked(&d.pushes, &pushDiagnosticRecord{
+		userID:        userID,
+		startedAtTime: received,
+		seq:           d.nextSeq,
+		finished:      true,
+		RequestID:     sanitizePushText(ack.RequestID),
+		StartedAt:     received.Format(time.RFC3339),
+		FinishedAt:    received.Format(time.RFC3339),
+		SyncStatus:    "late_ack",
+		Detail:        "ack received for request not in active buffer",
+		Acks: []pushAckDiagnostic{
+			{
+				DeviceID:    sanitizePushText(ack.DeviceID),
+				Status:      ack.Status,
+				ReceivedAt:  received.Format(time.RFC3339),
+				Late:        true,
+				BatchesSent: ack.BatchesSent,
+				SamplesSent: ack.SamplesSent,
+				Detail:      sanitizePushText(ack.Detail),
+			},
+		},
+	})
+}
+
+func (d *pushDiagnostics) snapshot(userID string, limit int) []pushDiagnosticRecord {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	var matched []*pushDiagnosticRecord
+	for _, rec := range d.inFlight {
+		if rec != nil && rec.userID == userID {
+			matched = append(matched, rec)
+		}
+	}
+	collectRing := func(r *diagRing) {
+		for i := 0; i < r.count; i++ {
+			idx := (r.next - 1 - i + len(r.entries)) % len(r.entries)
+			rec := r.entries[idx]
+			if rec != nil && rec.userID == userID {
+				matched = append(matched, rec)
+			}
+		}
+	}
+	collectRing(&d.pushes)
+	collectRing(&d.skips)
+
+	slices.SortFunc(matched, func(a, b *pushDiagnosticRecord) int {
+		if b.startedAtTime.After(a.startedAtTime) {
+			return 1
+		}
+		if a.startedAtTime.After(b.startedAtTime) {
+			return -1
+		}
+		if b.seq > a.seq {
+			return 1
+		}
+		if a.seq > b.seq {
+			return -1
+		}
+		return 0
+	})
+
+	n := min(limit, len(matched))
+	out := make([]pushDiagnosticRecord, 0, n)
+	for _, rec := range matched[:n] {
+		cp := *rec
+		cp.Acks = slices.Clone(rec.Acks)
+		if cp.Acks == nil {
+			cp.Acks = []pushAckDiagnostic{}
+		}
+		if len(rec.DeviceResults) > 0 {
+			cp.DeviceResults = slices.Clone(rec.DeviceResults)
+		}
+		out = append(out, cp)
+	}
+	return out
+}
+
+func (s *Server) handlePushDiagnostics(w http.ResponseWriter, r *http.Request) {
+	userID, ok := readUserID(w, r)
+	if !ok {
+		return
+	}
+	limit := defaultDiagnosticsLimit
+	if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n <= 0 {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid limit: must be a positive integer"})
+			return
+		}
+		if n > maxDiagnosticsLimit {
+			n = maxDiagnosticsLimit
+		}
+		limit = n
+	}
+
+	activeDevices := 0
+	if s.pushTokens != nil {
+		tokens, err := s.pushTokens.ActivePushTokens(r.Context(), userID)
+		if err != nil {
+			s.log.Warn("active push tokens count failed for diagnostics", "user_id", userID, "err", err.Error())
+		} else {
+			activeDevices = len(tokens)
+		}
+	}
+
+	lastIngestStr := ""
+	if lastIngest := s.lastIngestAt(r.Context(), userID); !lastIngest.IsZero() {
+		lastIngestStr = lastIngest.UTC().Format(time.RFC3339)
+	}
+
+	recent := []pushDiagnosticRecord{}
+	if s.pushDiag != nil {
+		recent = s.pushDiag.snapshot(userID, limit)
+	}
+
+	cooldownSec := int(max(s.pushCooldown, 0).Seconds())
+	freshnessSec := int(max(s.freshnessMaxAge, 0).Seconds())
+	writeJSON(w, http.StatusOK, pushDiagnosticsResponse{
+		UserID:                 userID,
+		APNSConfigured:         s.apns != nil,
+		DefaultTimeoutSeconds:  defaultSyncTimeoutSeconds,
+		CooldownSeconds:        cooldownSec,
+		FreshnessMaxAgeSeconds: freshnessSec,
+		LastIngestAt:           lastIngestStr,
+		ActiveDevices:          activeDevices,
+		RecentRequests:         recent,
+	})
+}
+
 // ---- Store ----
 
 func (st *Store) UpsertPushToken(ctx context.Context, t pushToken) error {
@@ -733,12 +1358,14 @@ func (st *Store) UpsertPushToken(ctx context.Context, t pushToken) error {
 			(user_id, device_id, apns_token, environment, bundle_id, device_token_id, updated_at, invalidated_at)
 		VALUES ($1, $2, $3, $4, $5, $6, now(), NULL)
 		ON CONFLICT (user_id, device_id) DO UPDATE SET
-			apns_token      = EXCLUDED.apns_token,
-			environment     = EXCLUDED.environment,
-			bundle_id       = EXCLUDED.bundle_id,
-			device_token_id = EXCLUDED.device_token_id,
-			updated_at      = now(),
-			invalidated_at  = NULL`,
+			apns_token       = EXCLUDED.apns_token,
+			environment      = EXCLUDED.environment,
+			bundle_id        = EXCLUDED.bundle_id,
+			device_token_id  = EXCLUDED.device_token_id,
+			updated_at       = now(),
+			invalidated_at   = NULL,
+			last_push_at     = CASE WHEN push_tokens.apns_token <> EXCLUDED.apns_token THEN NULL ELSE push_tokens.last_push_at END,
+			last_push_status = CASE WHEN push_tokens.apns_token <> EXCLUDED.apns_token THEN NULL ELSE push_tokens.last_push_status END`,
 		t.UserID, t.DeviceID, t.APNSToken, t.Environment, t.BundleID, t.DeviceTokenID)
 	if err != nil {
 		return fmt.Errorf("upsert push token: %w", err)
@@ -758,7 +1385,8 @@ func (st *Store) DeletePushToken(ctx context.Context, userID, deviceID string) e
 
 func (st *Store) ActivePushTokens(ctx context.Context, userID string) ([]pushToken, error) {
 	rows, err := st.pool.Query(ctx, `
-		SELECT pt.user_id::text, pt.device_id, pt.apns_token, pt.environment, pt.bundle_id, pt.device_token_id
+		SELECT pt.user_id::text, pt.device_id, pt.apns_token, pt.environment, pt.bundle_id, pt.device_token_id,
+		       CASE WHEN pt.last_push_status = '200' THEN pt.last_push_at ELSE NULL END AS last_push_at
 		FROM push_tokens pt
 		LEFT JOIN device_tokens dt ON dt.id = pt.device_token_id
 		WHERE pt.user_id = $1
@@ -773,12 +1401,30 @@ func (st *Store) ActivePushTokens(ctx context.Context, userID string) ([]pushTok
 	var tokens []pushToken
 	for rows.Next() {
 		var t pushToken
-		if err := rows.Scan(&t.UserID, &t.DeviceID, &t.APNSToken, &t.Environment, &t.BundleID, &t.DeviceTokenID); err != nil {
+		if err := rows.Scan(&t.UserID, &t.DeviceID, &t.APNSToken, &t.Environment, &t.BundleID, &t.DeviceTokenID, &t.LastPushAt); err != nil {
 			return nil, fmt.Errorf("scan push token: %w", err)
 		}
 		tokens = append(tokens, t)
 	}
 	return tokens, rows.Err()
+}
+
+func (st *Store) LastIngestAt(ctx context.Context, userID string) (time.Time, error) {
+	var t *time.Time
+	err := st.pool.QueryRow(ctx, `
+		SELECT max(received_at)
+		FROM batches
+		WHERE user_id = $1
+		  AND coalesce(type_identifier, '') <> 'probe'
+		  AND coalesce(reason, '') <> 'backfill'
+		  AND (coalesce(sample_count, 0) + coalesce(deletion_count, 0)) > 0`, userID).Scan(&t)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("query last ingest at: %w", err)
+	}
+	if t == nil {
+		return time.Time{}, nil
+	}
+	return t.UTC(), nil
 }
 
 func (st *Store) RecordPushAttempt(ctx context.Context, userID, deviceID, apnsToken, status string, invalidate bool) error {

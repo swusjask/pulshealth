@@ -64,13 +64,18 @@ func NewIngestClient(baseURL, token string, hc *http.Client) (*IngestClient, err
 // BaseURL returns the normalized ingest URL without credentials.
 func (c *IngestClient) BaseURL() string { return c.base.Redacted() }
 
+// SyncRequest is the POST /v1/sync/request body sent to server/ingest.
+type SyncRequest struct {
+	TimeoutSeconds int  `json:"timeout_seconds"`
+	MaxAgeSeconds  *int `json:"max_age_seconds,omitempty"`
+	Force          bool `json:"force,omitempty"`
+}
+
 // RequestSync asks server/ingest to send a silent push and wait for the phone to upload.
-func (c *IngestClient) RequestSync(ctx context.Context, userID string, timeoutSeconds int) (*SyncResult, error) {
+func (c *IngestClient) RequestSync(ctx context.Context, userID string, syncReq SyncRequest) (*SyncResult, error) {
 	u := *c.base
 	u.Path = c.base.Path + "/v1/sync/request"
-	payload, err := json.Marshal(struct {
-		TimeoutSeconds int `json:"timeout_seconds"`
-	}{TimeoutSeconds: timeoutSeconds})
+	payload, err := json.Marshal(syncReq)
 	if err != nil {
 		return nil, err
 	}

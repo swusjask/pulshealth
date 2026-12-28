@@ -95,6 +95,9 @@ func TestRequestSyncToolRegistrationAndAnnotations(t *testing.T) {
 		if a.OpenWorldHint == nil || !*a.OpenWorldHint {
 			t.Errorf("OpenWorldHint = %v, want true", a.OpenWorldHint)
 		}
+		if !strings.Contains(tool.Description, "default 25") || !strings.Contains(tool.Description, "max_age_seconds") || !strings.Contains(tool.Description, "force") {
+			t.Errorf("description missing P1/P2 guidance: %q", tool.Description)
+		}
 	}
 }
 
@@ -308,4 +311,99 @@ func TestRequestSync_PropagatesAPNSReceiptMetadata(t *testing.T) {
 	if out.RequestID != "req-123" || out.DevicesPushed != 1 || out.APNSStatus != 200 || out.APNSID != "apple-id-999" || out.APNSEnvironment != "production" {
 		t.Fatalf("unexpected APNs metadata in MCP output: %+v", out)
 	}
+}
+
+func TestRequestSync_DefaultTimeout25AndPassThroughMaxAgeForce(t *testing.T) {
+	now := time.Date(2026, 12, 28, 8, 0, 0, 0, time.UTC)
+	f := newFakeAPI(t)
+	hrVal := 64.0
+	hrUnit := "count/min"
+	f.respond("/v1/catalog/types", http.StatusOK, map[string]any{
+		"types": []CatalogType{
+			{Identifier: "HKQuantityTypeIdentifierHeartRate", Kind: "quantity", Unit: &hrUnit},
+		},
+	})
+	f.respond("/v1/metrics/latest", http.StatusOK, map[string]any{
+		"metrics": []LatestMetric{{
+			Identifier: "HKQuantityTypeIdentifierHeartRate",
+			Unit:       &hrUnit,
+			Value:      &hrVal,
+			Timestamp:  now.Add(-20 * time.Second).UnixMilli(),
+		}},
+	})
+
+	var got SyncRequest
+	var nextResp string
+	ingestSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = SyncRequest{}
+		_ = json.NewDecoder(r.Body).Decode(&got)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(nextResp))
+	}))
+	defer ingestSrv.Close()
+
+	s := f.service(t, "UTC")
+	s.now = func() time.Time { return now }
+	ic, _ := NewIngestClient(ingestSrv.URL, "ingest-tok", ingestSrv.Client())
+	s.ingest = ic
+
+	// 1. Default timeout is 25, max_age_seconds omitted, force false -> fresh_cached returned with metrics.
+	nextResp = `{"request_id":"req-fc","sync_status":"fresh_cached","waited_ms":2,"devices_pushed":0,"detail":"recent batch ingested 20s ago"}`
+	var out requestSyncOutput
+	res, _, err := s.requestSync(context.Background(), nil, requestSyncInput{
+		Types: []string{"HKQuantityTypeIdentifierHeartRate"},
+	})
+	resultJSON(t, res, err, &out)
+	if got.TimeoutSeconds != 25 || got.MaxAgeSeconds != nil || got.Force {
+		t.Fatalf("default SyncRequest = %+v, want timeout=25 max_age=nil force=false", got)
+	}
+	if out.SyncStatus != "fresh_cached" || out.DevicesPushed != 0 || len(out.Metrics) != 1 {
+		t.Fatalf("fresh_cached output = %+v", out)
+	}
+
+	// 2. Explicit max_age_seconds and force: true are passed through.
+	maxAge := 60
+	nextResp = `{"request_id":"req-force","sync_status":"synced","waited_ms":800,"devices_pushed":1,"batches_received":1,"samples_received":5}`
+	res, _, err = s.requestSync(context.Background(), nil, requestSyncInput{
+		Types:         []string{"HKQuantityTypeIdentifierHeartRate"},
+		MaxAgeSeconds: &maxAge,
+		Force:         true,
+	})
+	resultJSON(t, res, err, &out)
+	if got.MaxAgeSeconds == nil || *got.MaxAgeSeconds != 60 || !got.Force {
+		t.Fatalf("explicit SyncRequest = %+v, want max_age=60 force=true", got)
+	}
+	if out.SyncStatus != "synced" || out.DevicesPushed != 1 {
+		t.Fatalf("force output = %+v", out)
+	}
+
+	// 3. max_age_seconds=0 passes through and cooldown still returns metrics.
+	zero := 0
+	nextResp = `{"request_id":"req-cd","sync_status":"cooldown","waited_ms":1,"devices_pushed":0,"detail":"all 1 active device(s) in push cooldown; retry in 120s"}`
+	res, _, err = s.requestSync(context.Background(), nil, requestSyncInput{
+		Types:         []string{"HKQuantityTypeIdentifierHeartRate"},
+		MaxAgeSeconds: &zero,
+	})
+	resultJSON(t, res, err, &out)
+	if got.MaxAgeSeconds == nil || *got.MaxAgeSeconds != 0 {
+		t.Fatalf("zero SyncRequest = %+v, want max_age=0", got)
+	}
+	if out.SyncStatus != "cooldown" || len(out.Metrics) != 1 {
+		t.Fatalf("cooldown output = %+v", out)
+	}
+
+	// 4. Out-of-range max_age_seconds (<0 or >86400) returns an error.
+	neg := -10
+	_, _, err = s.requestSync(context.Background(), nil, requestSyncInput{
+		Types:         []string{"HKQuantityTypeIdentifierHeartRate"},
+		MaxAgeSeconds: &neg,
+	})
+	wantToolError(t, err, "max_age_seconds")
+
+	tooLarge := 86401
+	_, _, err = s.requestSync(context.Background(), nil, requestSyncInput{
+		Types:         []string{"HKQuantityTypeIdentifierHeartRate"},
+		MaxAgeSeconds: &tooLarge,
+	})
+	wantToolError(t, err, "max_age_seconds")
 }
