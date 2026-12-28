@@ -79,6 +79,11 @@ final class PushSyncDelegate: NSObject, UIApplicationDelegate {
         fetchCompletionHandler completionHandler: @escaping (UIBackgroundFetchResult) -> Void
     ) {
         guard let notification = PushSyncNotification.parse(userInfo: userInfo) else {
+            if let model {
+                Task {
+                    await model.engine.eventLog.log(.info, "Remote push ignored: missing request_id")
+                }
+            }
             completionHandler(.noData)
             return
         }
@@ -87,9 +92,13 @@ final class PushSyncDelegate: NSObject, UIApplicationDelegate {
             gate.complete(.noData)
             return
         }
+        let reqID = notification.requestID
+        Task {
+            await model.engine.eventLog.log(.info, "Remote push received: request_id=\(reqID)")
+        }
 
         let syncTask = Task { @MainActor in
-            await model.handleRemotePushSync(requestID: notification.requestID)
+            await model.handleRemotePushSync(requestID: reqID)
         }
 
         // Hard backstop before iOS's ~30s silent push budget expires.

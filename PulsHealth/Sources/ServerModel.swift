@@ -801,40 +801,112 @@ final class ServerModel: Identifiable {
             return false
         }
 
-        guard !isUpdatingConnection, !isSyncingAll else { return false }
+        if isUpdatingConnection {
+            await pushClient.sendAck(
+                baseURL: baseURL,
+                authToken: authToken,
+                userID: userID,
+                deviceID: deviceID,
+                requestID: requestID,
+                status: .error,
+                samplesSent: 0,
+                batchesSent: 0,
+                detail: "server configuration update in progress"
+            )
+            return false
+        }
+
+        var joinedBatches = 0
+        var joinedSamples = 0
+        if let existingTask = syncAllTask {
+            let startedWait = Date()
+            let runningBefore = Dictionary(
+                uniqueKeysWithValues: (await engine.wakeLog.recent(limit: 100))
+                    .filter { $0.outcome == .running }
+                    .map { ($0.id, (batches: $0.batches, samples: $0.samples)) }
+            )
+            let waitTimedOut = await Self.awaitTask(existingTask, until: deadline, cancelOnTimeout: false)
+            let recentWakes = await engine.wakeLog.recent(limit: 100).filter { record in
+                record.outcome == .running
+                    || runningBefore[record.id] != nil
+                    || (record.endedAt ?? record.startedAt) >= startedWait
+            }
+            for record in recentWakes {
+                let base = runningBefore[record.id] ?? (batches: 0, samples: 0)
+                joinedBatches += max(0, record.batches - base.batches)
+                joinedSamples += max(0, record.samples - base.samples)
+            }
+            // If the deadline was already hit while waiting on the in-flight sync,
+            // ack immediately with whatever the joined run uploaded. Otherwise fall
+            // through to run a fresh incremental pass with the remaining budget so
+            // samples arriving after the earlier run's raw sweep are picked up too.
+            if waitTimedOut || ContinuousClock.now >= deadline {
+                let status: PushAckStatus = (joinedBatches > 0 || joinedSamples > 0) ? .synced : .error
+                let detail = status == .synced
+                    ? "joined in-flight sync; deadline reached"
+                    : "in-flight sync still running at deadline"
+                await pushClient.sendAck(
+                    baseURL: baseURL,
+                    authToken: authToken,
+                    userID: userID,
+                    deviceID: deviceID,
+                    requestID: requestID,
+                    status: status,
+                    samplesSent: joinedSamples,
+                    batchesSent: joinedBatches,
+                    detail: detail
+                )
+                return status == .synced
+            }
+            if isUpdatingConnection {
+                await pushClient.sendAck(
+                    baseURL: baseURL,
+                    authToken: authToken,
+                    userID: userID,
+                    deviceID: deviceID,
+                    requestID: requestID,
+                    status: .error,
+                    samplesSent: joinedSamples,
+                    batchesSent: joinedBatches,
+                    detail: "server configuration update in progress"
+                )
+                return joinedBatches > 0 || joinedSamples > 0
+            }
+            if syncAllTask != nil {
+                let status: PushAckStatus = (joinedBatches > 0 || joinedSamples > 0) ? .synced : .error
+                await pushClient.sendAck(
+                    baseURL: baseURL,
+                    authToken: authToken,
+                    userID: userID,
+                    deviceID: deviceID,
+                    requestID: requestID,
+                    status: status,
+                    samplesSent: joinedSamples,
+                    batchesSent: joinedBatches,
+                    detail: "another sync started before push run"
+                )
+                return status == .synced
+            }
+        }
 
         let startedAt = wake.startedAt
-        await engine.registerWake(wake, detail: "remote push \(requestID)")
-
         let timedOut: Bool
         let wasCancelled: Bool
         if ContinuousClock.now >= deadline {
+            await engine.registerWake(wake, detail: "remote push \(requestID)")
             timedOut = true
             wasCancelled = Task.isCancelled
         } else {
+            // Register wake inside startSyncAll so there is no suspension gap between
+            // checking syncAllTask and claiming it.
             let syncTask = startSyncAll { [engine] in
+                await engine.registerWake(wake, detail: "remote push \(requestID)")
                 await WakeScope.$current.withValue(wake) {
                     await engine.syncAllEnabled(reason: .incremental)
                 }
             }
             timedOut = await withTaskCancellationHandler {
-                await withTaskGroup(of: Bool.self) { group in
-                    group.addTask {
-                        await syncTask.value
-                        return false
-                    }
-                    group.addTask {
-                        try? await Task.sleep(until: deadline, clock: .continuous)
-                        return !Task.isCancelled
-                    }
-                    let first = await group.next() ?? false
-                    if first {
-                        syncTask.cancel()
-                    }
-                    group.cancelAll()
-                    _ = await group.next()
-                    return first
-                }
+                await Self.awaitTask(syncTask, until: deadline, cancelOnTimeout: true)
             } onCancel: {
                 syncTask.cancel()
             }
@@ -846,8 +918,8 @@ final class ServerModel: Identifiable {
         await engine.finishWake(wake, outcome: expired ? .expired : .completed)
 
         let record = await engine.wakeLog.recent(limit: 50).last(where: { $0.id == wake.id })
-        let batches = record?.batches ?? 0
-        let samples = record?.samples ?? 0
+        let batches = joinedBatches + (record?.batches ?? 0)
+        let samples = joinedSamples + (record?.samples ?? 0)
 
         let status: PushAckStatus
         let detail: String?
@@ -878,6 +950,85 @@ final class ServerModel: Identifiable {
             detail: detail
         )
         return batches > 0 || samples > 0
+    }
+
+    /// Waits for `task` up to `deadline` without blocking past `deadline` if the
+    /// underlying HealthKit query does not unwind immediately on cancellation.
+    private nonisolated static func awaitTask(
+        _ task: Task<Void, Never>,
+        until deadline: ContinuousClock.Instant,
+        cancelOnTimeout: Bool
+    ) async -> Bool {
+        if ContinuousClock.now >= deadline {
+            if cancelOnTimeout { task.cancel() }
+            return true
+        }
+        final class ContinuationGate: @unchecked Sendable {
+            private let lock = NSLock()
+            private var continuation: CheckedContinuation<Bool, Never>?
+            private var timerTask: Task<Void, Never>?
+            private var resolved: Bool?
+
+            func set(_ continuation: CheckedContinuation<Bool, Never>) {
+                let earlyResult: Bool? = lock.withLock {
+                    if let resolved { return resolved }
+                    self.continuation = continuation
+                    return nil
+                }
+                if let earlyResult {
+                    continuation.resume(returning: earlyResult)
+                }
+            }
+
+            func setTimer(_ timer: Task<Void, Never>) {
+                let alreadyResolved: Bool = lock.withLock {
+                    if resolved != nil { return true }
+                    self.timerTask = timer
+                    return false
+                }
+                if alreadyResolved {
+                    timer.cancel()
+                }
+            }
+
+            func resume(timedOut: Bool) {
+                let (cont, timer): (CheckedContinuation<Bool, Never>?, Task<Void, Never>?) = lock.withLock {
+                    guard resolved == nil else { return (nil, nil) }
+                    resolved = timedOut
+                    let c = continuation
+                    let t = timerTask
+                    continuation = nil
+                    timerTask = nil
+                    return (c, t)
+                }
+                timer?.cancel()
+                cont?.resume(returning: timedOut)
+            }
+        }
+        let gate = ContinuationGate()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                gate.set(continuation)
+                let timer = Task.detached {
+                    do {
+                        try await Task.sleep(until: deadline, clock: .continuous)
+                    } catch {
+                        return
+                    }
+                    guard !Task.isCancelled else { return }
+                    if cancelOnTimeout { task.cancel() }
+                    gate.resume(timedOut: true)
+                }
+                gate.setTimer(timer)
+                Task.detached {
+                    await task.value
+                    gate.resume(timedOut: false)
+                }
+            }
+        } onCancel: {
+            if cancelOnTimeout { task.cancel() }
+            gate.resume(timedOut: true)
+        }
     }
 
     func startBackfill() async {
