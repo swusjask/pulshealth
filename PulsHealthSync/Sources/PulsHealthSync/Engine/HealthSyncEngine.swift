@@ -135,6 +135,7 @@ public actor HealthSyncEngine {
     var aggregateSyncHook: (@Sendable (AggregateConfig) async -> Void)?
     var routeObserverProbe: (@Sendable (Data?) async throws -> RouteObserverProbeResult)?
     var backgroundDeliveryHook: (@Sendable (HKSampleType) async throws -> Void)?
+    var queryPageHook: (@Sendable (String, HKQueryAnchor?, Date, SyncConfiguration) async throws -> MergedPage)?
 
     struct RouteObserverProbeResult: Sendable {
         let addedEndDates: [Date]
@@ -841,6 +842,34 @@ public actor HealthSyncEngine {
         }
     }
 
+    /// Fast raw-only incremental pass for silent APNs pushes.
+    ///
+    /// Skips activity summaries, aggregate recomputes, readable-history checks,
+    /// workout routes/streams, and unbounded historical backfills so the phone
+    /// can upload fresh raw samples and send `/v1/push/ack` well inside iOS's
+    /// silent-push background budget.
+    public func syncForRemotePush() async {
+        guard let configurationUse = beginConfigurationUse() else { return }
+        defer { activeSyncs.remove(configurationUse) }
+        let config = await store.configuration
+        guard !config.isPaused else { return }
+        let sampleIDs = config.enabledTypes.sorted().filter { !HealthTypeCatalog.isActivitySummary($0) }
+        guard !sampleIDs.isEmpty else { return }
+        guard await isHealthDataAccessible() else {
+            await eventLog.log(
+                .info,
+                "Device locked — HealthKit is unreadable; skipping remote-push sync of \(sampleIDs.count) types")
+            return
+        }
+        if observerFailed { await startObserving() }
+        await eventLog.log(.info, "Starting remote-push raw sync of \(sampleIDs.count) types (merged batches)")
+        let workoutsBefore = workoutsUploaded
+        await syncTypesForRemotePush(sampleIDs)
+        await noteWorkoutsArrived(since: workoutsBefore)
+        await eventLog.log(.info, "Completed remote-push raw sync of \(sampleIDs.count) types")
+        notifyChanged()
+    }
+
     /// Run a full sync of the given types, `maxConcurrentTypes` at a time.
     ///
     /// Incremental runs take the merged path (see `MergedSync`): their pages are
@@ -1213,7 +1242,7 @@ public actor HealthSyncEngine {
 
     /// Secondary data attached to a workout batch: GPS routes, intra-workout
     /// quantity-series streams, and the user profile (DOB/sex for HR zones).
-    struct WorkoutEnrichment {
+    struct WorkoutEnrichment: Sendable {
         var routes: [RoutePayload] = []
         var series: [WorkoutSeriesPayload] = []
         var profile: ProfilePayload?

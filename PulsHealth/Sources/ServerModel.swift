@@ -858,35 +858,53 @@ final class ServerModel: Identifiable {
                 )
                 return status == .synced
             }
-            if isUpdatingConnection {
-                await pushClient.sendAck(
-                    baseURL: baseURL,
-                    authToken: authToken,
-                    userID: userID,
-                    deviceID: deviceID,
-                    requestID: requestID,
-                    status: .error,
-                    samplesSent: joinedSamples,
-                    batchesSent: joinedBatches,
-                    detail: "server configuration update in progress"
-                )
-                return joinedBatches > 0 || joinedSamples > 0
-            }
-            if syncAllTask != nil {
-                let status: PushAckStatus = (joinedBatches > 0 || joinedSamples > 0) ? .synced : .error
-                await pushClient.sendAck(
-                    baseURL: baseURL,
-                    authToken: authToken,
-                    userID: userID,
-                    deviceID: deviceID,
-                    requestID: requestID,
-                    status: status,
-                    samplesSent: joinedSamples,
-                    batchesSent: joinedBatches,
-                    detail: "another sync started before push run"
-                )
-                return status == .synced
-            }
+        }
+
+        // Snapshot running wakes before claiming `syncAllTask` so any overlapping
+        // observer wake that uploads while `syncForRemotePush` waits for release
+        // is credited in `/v1/push/ack`, and keep the `syncAllTask` check free of
+        // suspension points right before `startSyncAll`.
+        let pushWindowStart = Date()
+        let wakesBeforePush = await engine.wakeLog.recent(limit: 100)
+        let runningBeforePush = Dictionary(
+            uniqueKeysWithValues: wakesBeforePush
+                .filter { $0.outcome == .running }
+                .map { ($0.id, (batches: $0.batches, samples: $0.samples)) }
+        )
+        let finishedBeforePush = Set(
+            wakesBeforePush
+                .filter { $0.outcome != .running }
+                .map(\.id)
+        )
+
+        if isUpdatingConnection {
+            await pushClient.sendAck(
+                baseURL: baseURL,
+                authToken: authToken,
+                userID: userID,
+                deviceID: deviceID,
+                requestID: requestID,
+                status: .error,
+                samplesSent: joinedSamples,
+                batchesSent: joinedBatches,
+                detail: "server configuration update in progress"
+            )
+            return joinedBatches > 0 || joinedSamples > 0
+        }
+        if syncAllTask != nil {
+            let status: PushAckStatus = (joinedBatches > 0 || joinedSamples > 0) ? .synced : .error
+            await pushClient.sendAck(
+                baseURL: baseURL,
+                authToken: authToken,
+                userID: userID,
+                deviceID: deviceID,
+                requestID: requestID,
+                status: status,
+                samplesSent: joinedSamples,
+                batchesSent: joinedBatches,
+                detail: "another sync started before push run"
+            )
+            return status == .synced
         }
 
         let startedAt = wake.startedAt
@@ -902,7 +920,7 @@ final class ServerModel: Identifiable {
             let syncTask = startSyncAll { [engine] in
                 await engine.registerWake(wake, detail: "remote push \(requestID)")
                 await WakeScope.$current.withValue(wake) {
-                    await engine.syncAllEnabled(reason: .incremental)
+                    await engine.syncForRemotePush()
                 }
             }
             timedOut = await withTaskCancellationHandler {
@@ -917,9 +935,21 @@ final class ServerModel: Identifiable {
         let expired = timedOut || wasCancelled
         await engine.finishWake(wake, outcome: expired ? .expired : .completed)
 
-        let record = await engine.wakeLog.recent(limit: 50).last(where: { $0.id == wake.id })
-        let batches = joinedBatches + (record?.batches ?? 0)
-        let samples = joinedSamples + (record?.samples ?? 0)
+        let recentWakes = await engine.wakeLog.recent(limit: 100)
+        let record = recentWakes.last(where: { $0.id == wake.id })
+        var overlappingBatches = 0
+        var overlappingSamples = 0
+        for other in recentWakes where other.id != wake.id && !finishedBeforePush.contains(other.id) {
+            let overlapped = other.outcome == .running
+                || runningBeforePush[other.id] != nil
+                || (other.endedAt ?? other.startedAt) >= pushWindowStart
+            guard overlapped else { continue }
+            let base = runningBeforePush[other.id] ?? (batches: 0, samples: 0)
+            overlappingBatches += max(0, other.batches - base.batches)
+            overlappingSamples += max(0, other.samples - base.samples)
+        }
+        let batches = joinedBatches + overlappingBatches + (record?.batches ?? 0)
+        let samples = joinedSamples + overlappingSamples + (record?.samples ?? 0)
 
         let status: PushAckStatus
         let detail: String?

@@ -1,10 +1,11 @@
 import Foundation
+import HealthKit
 import XCTest
 import SwiftUI
 import Security
 import os
 import StoreKitTest
-import PulsHealthSync
+@testable import PulsHealthSync
 @testable import PulsHealth
 
 /// `AppModel`'s state machine: whether the first-run flow shows, what its
@@ -2558,6 +2559,126 @@ extension AppModelTests {
         let wakes = await h.engine.wakeLog.recent(limit: 10)
         XCTAssertTrue(wakes.contains { $0.trigger == .manual && $0.detail == "manual" })
     }
+
+    func testRunRemotePushSyncSendsAckAfterFastRawSync() async throws {
+        PushAckRecordingProtocol.reset()
+        let dailySteps = AggregateConfig(
+            typeIdentifier: steps,
+            function: .sum,
+            intervalValue: 1,
+            intervalUnit: .day
+        )
+        let stored = SyncConfiguration(
+            enabledTypes: [steps, HealthTypeCatalog.activitySummaryIdentifier],
+            serverURL: mine,
+            authToken: "own",
+            aggregates: [dailySteps],
+            userID: user
+        )
+        let h = try await makeModel(
+            flags: ["onboardingCompleted": true, "authorizationRequested": true],
+            stored: stored
+        )
+        await h.model.start()
+
+        let initialAnchor = try NSKeyedArchiver.archivedData(
+            withRootObject: HKQueryAnchor(fromValue: 10),
+            requiringSecureCoding: true
+        )
+        await h.engine.store.update(steps) {
+            $0.backfillComplete = true
+            $0.anchorData = initialAnchor
+        }
+        let transport = RemotePushRecordingTransport()
+        await h.engine.setTransport(transport)
+        await h.engine.useProtectedDataForRemotePushTest(true)
+        let stepsID = steps
+        await h.engine.useQueryPageHookForRemotePushTest { identifier, _, _, _ in
+            guard identifier == stepsID else {
+                return MergedPage(
+                    identifier: identifier,
+                    samples: [],
+                    deletions: [],
+                    newAnchor: HKQueryAnchor(fromValue: 1),
+                    newAnchorData: try NSKeyedArchiver.archivedData(
+                        withRootObject: HKQueryAnchor(fromValue: 1),
+                        requiringSecureCoding: true
+                    ),
+                    enrichment: HealthSyncEngine.WorkoutEnrichment(),
+                    queryDuration: 0.01,
+                    drained: true,
+                    rawCount: 0,
+                    dropped: 0
+                )
+            }
+            let now = Date()
+            let sample0 = SyncSample(
+                uuid: UUID(),
+                type: identifier,
+                kind: .quantity,
+                start: now.addingTimeInterval(-60),
+                end: now,
+                value: 1,
+                unit: "count"
+            )
+            let sample1 = SyncSample(
+                uuid: UUID(),
+                type: identifier,
+                kind: .quantity,
+                start: now.addingTimeInterval(-61),
+                end: now.addingTimeInterval(-1),
+                value: 2,
+                unit: "count"
+            )
+            let samples: [SyncSample] = [sample0, sample1]
+            return MergedPage(
+                identifier: identifier,
+                samples: samples,
+                deletions: [],
+                newAnchor: HKQueryAnchor(fromValue: 12),
+                newAnchorData: try NSKeyedArchiver.archivedData(
+                    withRootObject: HKQueryAnchor(fromValue: 12),
+                    requiringSecureCoding: true
+                ),
+                enrichment: HealthSyncEngine.WorkoutEnrichment(),
+                queryDuration: 0.01,
+                drained: true,
+                rawCount: samples.count,
+                dropped: 0
+            )
+        }
+
+        let client = PushRegistrationClient(session: session(PushAckRecordingProtocol.self))
+        let hasNewData = await h.model.server.runRemotePushSync(
+            requestID: "req-p1-fast",
+            deviceID: "dev-p1",
+            deadline: ContinuousClock.now + .seconds(10),
+            pushClient: client
+        )
+
+        XCTAssertTrue(hasNewData)
+        let requests = PushAckRecordingProtocol.requests()
+        XCTAssertEqual(requests.count, 1)
+        XCTAssertEqual(requests.first?.path, "/v1/push/ack")
+        let payload = try XCTUnwrap(
+            try JSONSerialization.jsonObject(with: XCTUnwrap(requests.first?.body)) as? [String: Any]
+        )
+        XCTAssertEqual(payload["request_id"] as? String, "req-p1-fast")
+        XCTAssertEqual(payload["device_id"] as? String, "dev-p1")
+        XCTAssertEqual(payload["status"] as? String, "synced")
+        XCTAssertEqual(payload["samples_sent"] as? Int, 2)
+        XCTAssertEqual(payload["batches_sent"] as? Int, 1)
+
+        let uploadedBatches = await transport.batches
+        XCTAssertEqual(uploadedBatches.count, 1)
+        XCTAssertEqual(uploadedBatches.first?.samples.count, 2)
+        XCTAssertTrue(uploadedBatches.allSatisfy { $0.aggregates.isEmpty && $0.activitySummaries.isEmpty })
+
+        let wakes = await h.engine.wakeLog.recent(limit: 10)
+        XCTAssertTrue(wakes.contains {
+            $0.trigger == .remotePush && $0.outcome == .completed && $0.batches == 1 && $0.samples == 2
+        })
+    }
 }
 
 /// Stands in for `OneTimeSender`: no HealthKit, no socket.
@@ -2663,4 +2784,70 @@ private final class PausedConnectionTestProtocol: URLProtocol, @unchecked Sendab
         }
     }
     override func stopLoading() {}
+}
+
+private final class PushAckRecordingProtocol: URLProtocol, @unchecked Sendable {
+    private static let recorded = OSAllocatedUnfairLock<[(path: String, body: Data)]>(initialState: [])
+
+    static func reset() {
+        recorded.withLock { $0.removeAll() }
+    }
+
+    static func requests() -> [(path: String, body: Data)] {
+        recorded.withLock { $0 }
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        let path = request.url?.path ?? ""
+        let body = request.httpBody ?? Self.readBodyStream(request.httpBodyStream)
+        Self.recorded.withLock { $0.append((path: path, body: body)) }
+        let response = HTTPURLResponse(
+            url: request.url!, statusCode: 200, httpVersion: nil,
+            headerFields: ["Content-Type": "application/json"]
+        )!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(#"{"ok":true}"#.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
+
+    private static func readBodyStream(_ stream: InputStream?) -> Data {
+        guard let stream else { return Data() }
+        stream.open()
+        defer { stream.close() }
+        var data = Data()
+        let buffer = UnsafeMutablePointer<UInt8>.allocate(capacity: 4_096)
+        defer { buffer.deallocate() }
+        while stream.hasBytesAvailable {
+            let count = stream.read(buffer, maxLength: 4_096)
+            guard count > 0 else { break }
+            data.append(buffer, count: count)
+        }
+        return data
+    }
+}
+
+private actor RemotePushRecordingTransport: SyncTransport {
+    private(set) var batches: [SyncBatch] = []
+
+    func upload(_ batch: SyncBatch) async throws -> UploadResult {
+        batches.append(batch)
+        return UploadResult(bytesSent: 128, duration: 0.01)
+    }
+}
+
+private extension HealthSyncEngine {
+    func useProtectedDataForRemotePushTest(_ available: Bool) {
+        protectedDataOverride = available
+    }
+
+    func useQueryPageHookForRemotePushTest(
+        _ hook: (@Sendable (String, HKQueryAnchor?, Date, SyncConfiguration) async throws -> MergedPage)?
+    ) {
+        queryPageHook = hook
+    }
 }

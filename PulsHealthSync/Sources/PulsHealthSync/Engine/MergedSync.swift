@@ -46,6 +46,82 @@ extension HealthSyncEngine {
         }
     }
 
+    /// Fast raw-only merged pass for silent remote pushes:
+    /// - Settled types (`backfillComplete == true`) run their anchored `.main`
+    ///   incremental query first, packed into merged batches.
+    /// - Unsettled types (`backfillComplete == false`) run second using a forced
+    ///   bounded `.recent` window pass and skip the unbounded historical `.main`
+    ///   sweep, never marking them `backfillComplete`.
+    /// - Types already held by an in-flight observer wake or backfill are waited
+    ///   on via `waitForRelease` and then given one fast follow-up pass once free.
+    func syncTypesForRemotePush(_ ids: [String]) async {
+        let claimed = claimTypes(ids)
+        let heldByOther = Set(ids).subtracting(claimed)
+
+        if !claimed.isEmpty {
+            await drainRemotePushTypes(claimed)
+        }
+
+        guard !heldByOther.isEmpty, !Task.isCancelled else { return }
+        await waitForRelease(of: heldByOther, upTo: Self.observerWaitLimit)
+        guard !Task.isCancelled else { return }
+
+        let followUpIDs = ids.filter { heldByOther.contains($0) }
+        let newlyClaimed = claimTypes(followUpIDs)
+        guard !newlyClaimed.isEmpty else { return }
+        await drainRemotePushTypes(newlyClaimed)
+    }
+
+    private func drainRemotePushTypes(_ claimed: [String]) async {
+        defer { for id in claimed { activeSyncs.remove(id) } }
+        // Any resync requested before this pass starts is satisfied by the
+        // initial round below; only arrivals after the first suspension point
+        // trigger a follow-up round.
+        for id in claimed { pendingResync.remove(id) }
+
+        var settled: [String] = []
+        var unsettled: [String] = []
+        for id in claimed {
+            if await store.state(for: id).backfillComplete {
+                settled.append(id)
+            } else {
+                unsettled.append(id)
+            }
+        }
+
+        var settledRound = settled
+        var unsettledRound = unsettled
+        while !Task.isCancelled && (!settledRound.isEmpty || !unsettledRound.isEmpty) {
+            if !settledRound.isEmpty {
+                await runMergedSync(settledRound, reason: .incremental, pass: .main)
+            }
+            if !unsettledRound.isEmpty, !Task.isCancelled {
+                await sendRemotePushRecentWindows(unsettledRound)
+            }
+            if Task.isCancelled {
+                settledRound = []
+                unsettledRound = []
+            } else {
+                settledRound = settled.filter { pendingResync.remove($0) != nil }
+                unsettledRound = unsettled.filter { pendingResync.remove($0) != nil }
+            }
+        }
+    }
+
+    /// Bounded recent-window pass for silent remote pushes over unsettled types.
+    /// Runs even when `config.startDate` is within `2 * RecentSampleWindow.span`
+    /// (for example the default 30-day range or Free tier) without ever marking
+    /// the type `backfillComplete` or advancing its `.main` anchor.
+    func sendRemotePushRecentWindows(_ claimed: [String]) async {
+        var ids = claimed
+        if !recentWindowFirst {
+            ids = []
+            for id in claimed where await store.state(for: id).recentAnchorData != nil { ids.append(id) }
+        }
+        guard !ids.isEmpty, !Task.isCancelled else { return }
+        await runMergedSync(ids, reason: .incremental, pass: .recent, forceBoundedRecent: true)
+    }
+
     /// The recent-window pass (`RecentSampleWindow`) over types the caller
     /// holds, ahead of their sweep. Only types still backfilling take part, so
     /// on a settled install this costs nothing. An engine built with
@@ -64,7 +140,12 @@ extension HealthSyncEngine {
 
     // MARK: - One run
 
-    private func runMergedSync(_ ids: [String], reason: SyncReason, pass: SweepPass = .main) async {
+    private func runMergedSync(
+        _ ids: [String],
+        reason: SyncReason,
+        pass: SweepPass = .main,
+        forceBoundedRecent: Bool = false
+    ) async {
         await ensureTransport()
         guard let transport else {
             await eventLog.log(.error, "No transport configured — set server URL and token")
@@ -108,16 +189,22 @@ extension HealthSyncEngine {
             case .main:
                 starts[id] = config.startDate
             case .recent:
-                guard !state.backfillComplete,
-                      let windowStart = state.recentWindowStart
+                guard !state.backfillComplete else { continue }
+                let windowStart: Date
+                if forceBoundedRecent {
+                    windowStart = state.recentWindowStart ?? now.addingTimeInterval(-RecentSampleWindow.span)
+                } else {
+                    guard let start = state.recentWindowStart
                         ?? RecentSampleWindow.start(syncingFrom: config.startDate, now: now)
-                else { continue }
+                    else { continue }
+                    windowStart = start
+                }
                 starts[id] = max(windowStart, config.startDate)
             }
             let cursor = await storedAnchor(
                 pass == .main ? state.anchorData : state.recentAnchorData, of: id, pass: pass)
             // A stream over the whole range that lost its anchor is the sweep.
-            if pass == .recent, cursor == nil, starts[id] == config.startDate { continue }
+            if pass == .recent, !forceBoundedRecent, cursor == nil, starts[id] == config.startDate { continue }
             cursors[id] = cursor
             let isBackfill = !state.backfillComplete
             activities[id] = isBackfill ? .backfilling : .syncing
@@ -420,6 +507,9 @@ extension HealthSyncEngine {
               let sampleType = descriptor.sampleType else {
             throw SyncError.unknownType(identifier)
         }
+        if let queryPageHook {
+            return try await queryPageHook(identifier, anchor, start, config)
+        }
         // Per-kind cap (`maxPageSize`): an ECG or heartbeat page is enriched
         // in memory before upload, so it pages far smaller than the rest.
         let pageSize = descriptor.pageSize(batchSize: config.batchSize)
@@ -666,7 +756,7 @@ extension HealthSyncEngine {
 }
 
 /// One anchored-query page, held until it can be packed into an upload.
-struct MergedPage {
+struct MergedPage: Sendable {
     let identifier: String
     var samples: [SyncSample]
     var deletions: [SyncDeletion]
