@@ -198,3 +198,32 @@ func fetchAllLatestQuantityMetrics(ctx context.Context, api *APIClient) ([]Lates
 	}
 	return all, nil
 }
+
+const descGetPushDiagnostics = `Inspect bounded, non-secret on-demand push sync diagnostics from server/ingest (GET /v1/push/diagnostics): ` +
+	`recent push attempts, APNs status and IDs, per-device delivery or cooldown results, matched and late acknowledgements, and freshness/cooldown skips. ` +
+	`Contains no APNs device tokens, keys, or secrets.`
+
+type getPushDiagnosticsInput struct {
+	Limit *int   `json:"limit,omitempty" jsonschema:"Maximum number of recent requests to return, 1 to 50; default 20"`
+	User  string `json:"user,omitempty" jsonschema:"A user_id from list_users. Optional; omit for the default person"`
+}
+
+func (s *service) getPushDiagnostics(ctx context.Context, req *mcp.CallToolRequest, in getPushDiagnosticsInput) (*mcp.CallToolResult, any, error) {
+	s = s.forContext(ctx)
+	_, userID, err := s.scope(req, in.User)
+	if err != nil {
+		return nil, nil, err
+	}
+	limit := 0
+	if in.Limit != nil {
+		if *in.Limit < 1 || *in.Limit > 50 {
+			return nil, nil, fmt.Errorf("limit must be between 1 and 50")
+		}
+		limit = *in.Limit
+	}
+	diag, err := s.ingest.GetPushDiagnostics(ctx, userID, limit)
+	if err != nil {
+		return nil, nil, err
+	}
+	return jsonResult(diag)
+}

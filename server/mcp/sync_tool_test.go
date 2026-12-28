@@ -407,3 +407,59 @@ func TestRequestSync_DefaultTimeout25AndPassThroughMaxAgeForce(t *testing.T) {
 	})
 	wantToolError(t, err, "max_age_seconds")
 }
+
+func TestGetPushDiagnostics_RegisteredScopedAndValidated(t *testing.T) {
+	f := newFakeAPI(t)
+	var gotPath, gotLimit, gotUser, gotAuth string
+	ingestSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		gotLimit = r.URL.Query().Get("limit")
+		gotUser = r.Header.Get("X-User-ID")
+		gotAuth = r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"user_id":"00000000-0000-0000-0000-000000000000","apns_configured":true,"default_timeout_seconds":25,"cooldown_seconds":180,"freshness_max_age_seconds":180,"active_devices":1,"recent_requests":[{"request_id":"req-1","started_at":"2026-12-28T10:00:00Z","sync_status":"timeout","devices_pushed":1,"apns_status":200,"apns_id":"apns-1","acks":[{"device_id":"iphone","status":"synced","received_at":"2026-12-28T10:00:46Z","latency_ms":46000,"late":true,"batches_sent":1,"samples_sent":2}]}]}`))
+	}))
+	defer ingestSrv.Close()
+
+	s := f.service(t, "UTC")
+	ic, _ := NewIngestClient(ingestSrv.URL, "ingest-tok", ingestSrv.Client())
+	s.ingest = ic
+
+	// Tool is listed when s.ingest is configured.
+	tools, err := connectInMemory(t, s).ListTools(context.Background(), &mcp.ListToolsParams{})
+	if err != nil {
+		t.Fatalf("ListTools: %v", err)
+	}
+	if !slices.Contains(toolNames(tools), "get_push_diagnostics") {
+		t.Fatalf("get_push_diagnostics missing from tools: %v", toolNames(tools))
+	}
+
+	limit := 10
+	var out PushDiagnostics
+	res, _, err := s.getPushDiagnostics(context.Background(), nil, getPushDiagnosticsInput{Limit: &limit})
+	resultJSON(t, res, err, &out)
+	if gotPath != "/v1/push/diagnostics" || gotLimit != "10" || gotAuth != "Bearer ingest-tok" {
+		t.Fatalf("request = path:%q limit:%q auth:%q", gotPath, gotLimit, gotAuth)
+	}
+	if gotUser != "" || !out.APNSConfigured || out.DefaultTimeoutSeconds != 25 || len(out.RecentRequests) != 1 {
+		t.Fatalf("diag = %+v", out)
+	}
+	if len(out.RecentRequests[0].Acks) != 1 || !out.RecentRequests[0].Acks[0].Late {
+		t.Fatalf("late ack not preserved: %+v", out.RecentRequests[0].Acks)
+	}
+
+	// Out-of-range limit rejected.
+	zero := 0
+	_, _, err = s.getPushDiagnostics(context.Background(), nil, getPushDiagnosticsInput{Limit: &zero})
+	wantToolError(t, err, "limit")
+	big := 51
+	_, _, err = s.getPushDiagnostics(context.Background(), nil, getPushDiagnosticsInput{Limit: &big})
+	wantToolError(t, err, "limit")
+
+	// Pinned user scope enforced.
+	s.api = s.api.ForUser("11111111-1111-4111-8111-111111111111")
+	_, _, err = s.getPushDiagnostics(context.Background(), nil, getPushDiagnosticsInput{
+		User: "22222222-2222-4222-8222-222222222222",
+	})
+	wantToolError(t, err, "pinned")
+}

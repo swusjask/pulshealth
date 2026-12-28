@@ -128,6 +128,7 @@ func (s *service) addTools(server *mcp.Server) {
 	mcp.AddTool(server, readOnlyTool("get_state_of_mind", "State of Mind", descGetStateOfMind), s.getStateOfMind)
 	if s.ingest != nil {
 		mcp.AddTool(server, requestSyncTool(), s.requestSync)
+		mcp.AddTool(server, readOnlyTool("get_push_diagnostics", "Push sync diagnostics", descGetPushDiagnostics), s.getPushDiagnostics)
 	}
 }
 
